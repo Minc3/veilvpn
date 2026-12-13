@@ -2,7 +2,7 @@
 
 **VeilVPN** is a native Kotlin/Jetpack Compose Android VPN application supporting **two distinct VPN protocols in one app**, paired with a **heavily hardened Go HTTPS/443 VPN server** deployed via Docker Compose:
 
-1. **WireGuard Tunnel** — Native userspace WireGuard powered by the official `com.wireguard.android:tunnel` (`wireguard-go`) library, with keypair generation and `.conf` import.
+1. **WireGuard Tunnel** — Native userspace WireGuard powered by the official `com.wireguard.android:tunnel` (`wireguard-go`) library, with keypair generation, `.conf` import, and **native camera QR code scanning** (CameraX + ZXing, zero Play Services required).
 2. **VeilTLS (HTTPS/443 Key-Authenticated Stealth VPN)** — Covert Layer-3 VPN running over standard TLS 1.3 on TCP port `443` with WireGuard-style asymmetric X25519 keys (and optional PSK) — **zero usernames or passwords** — and active-probe-resistant decoy HTTPS fallback.
 
 Both VPN modes in the Android app feature full **per-app split tunneling**, **IP/CIDR split routing**, and **DNS routing control**.

@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 
 sealed interface EditorTarget {
     data object None : EditorTarget
+    data object ScanQr : EditorTarget
     data class Create(val type: VpnType) : EditorTarget
     data class Edit(val profile: VpnProfile) : EditorTarget
 }
@@ -31,6 +32,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     val editorTarget: StateFlow<EditorTarget> = _editorTarget.asStateFlow()
 
     var pendingProfileToConnect: VpnProfile? = null
+
+    fun openQrScanner() {
+        _editorTarget.value = EditorTarget.ScanQr
+    }
 
     fun openCreateEditor(type: VpnType) {
         _editorTarget.value = EditorTarget.Create(type)

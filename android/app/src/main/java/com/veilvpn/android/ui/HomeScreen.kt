@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Https
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.AlertDialog
@@ -69,6 +70,7 @@ fun HomeScreen(
     onConnect: (VpnProfile) -> Unit,
     onDisconnect: () -> Unit,
     onAddProfile: (VpnType) -> Unit,
+    onScanWireGuardQr: () -> Unit,
     onImportWireGuardConf: (String, String) -> Result<VpnProfile>,
     onEditProfile: (VpnProfile) -> Unit,
     onDeleteProfile: (VpnProfile) -> Unit
@@ -120,6 +122,14 @@ fun HomeScreen(
                         onClick = {
                             showAddMenu = false
                             onAddProfile(VpnType.WIREGUARD)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Scan WireGuard QR Code") },
+                        leadingIcon = { Icon(Icons.Default.QrCodeScanner, contentDescription = null) },
+                        onClick = {
+                            showAddMenu = false
+                            onScanWireGuardQr()
                         }
                     )
                     DropdownMenuItem(
@@ -180,7 +190,8 @@ fun HomeScreen(
                 item {
                     EmptyProfilesCard(
                         onAddVeilTls = { onAddProfile(VpnType.VEIL_TLS) },
-                        onAddWireGuard = { onAddProfile(VpnType.WIREGUARD) }
+                        onAddWireGuard = { onAddProfile(VpnType.WIREGUARD) },
+                        onScanWireGuardQr = onScanWireGuardQr
                     )
                 }
             } else {
@@ -415,7 +426,8 @@ private fun ProfileCard(
 @Composable
 private fun EmptyProfilesCard(
     onAddVeilTls: () -> Unit,
-    onAddWireGuard: () -> Unit
+    onAddWireGuard: () -> Unit,
+    onScanWireGuardQr: () -> Unit
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -424,7 +436,7 @@ private fun EmptyProfilesCard(
         ) {
             Text("No VPN profiles yet", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text(
-                "Create a key-authenticated HTTPS/443 (VeilTLS) profile for your Go server, or add a standard WireGuard tunnel with full app, IP, and DNS routing controls.",
+                "Create a key-authenticated HTTPS/443 (VeilTLS) profile for your Go server, or add/scan a WireGuard tunnel with full app, IP, and DNS routing controls.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -435,6 +447,11 @@ private fun EmptyProfilesCard(
                 OutlinedButton(onClick = onAddWireGuard, modifier = Modifier.weight(1f)) {
                     Text("Add WireGuard")
                 }
+            }
+            OutlinedButton(onClick = onScanWireGuardQr, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Scan WireGuard QR Code")
             }
         }
     }

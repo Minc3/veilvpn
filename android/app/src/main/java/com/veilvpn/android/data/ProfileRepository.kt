@@ -198,6 +198,7 @@ class ProfileRepository(context: Context) {
          * Parses and validates a standard WireGuard `.conf` INI configuration into a VpnProfile.
          */
         fun parseWireGuardConf(name: String, confText: String): VpnProfile {
+            require(confText.length <= 8192) { "WireGuard configuration exceeds maximum allowed size (8 KB)" }
             var section = ""
             var peerCount = 0
             var privKey = ""

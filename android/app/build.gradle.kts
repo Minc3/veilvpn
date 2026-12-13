@@ -13,8 +13,8 @@ android {
         applicationId = "com.veilvpn.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -97,6 +97,14 @@ dependencies {
 
     // BouncyCastle for X25519 + ChaCha20-Poly1305 + HKDF-SHA256 (VeilTLS v1)
     implementation("org.bouncycastle:bcprov-jdk18on:1.80")
+
+    // Native CameraX + pure-Java ZXing for WireGuard QR code scanning (no Play Services required)
+    val cameraxVersion = "1.4.0"
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
+    implementation("com.google.zxing:core:3.5.3")
 
     // Unit tests
     testImplementation("junit:junit:4.13.2")

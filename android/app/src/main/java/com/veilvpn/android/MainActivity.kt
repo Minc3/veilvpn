@@ -19,6 +19,7 @@ import com.veilvpn.android.model.VpnProfile
 import com.veilvpn.android.ui.EditorTarget
 import com.veilvpn.android.ui.HomeScreen
 import com.veilvpn.android.ui.ProfileEditorScreen
+import com.veilvpn.android.ui.QrScannerScreen
 import com.veilvpn.android.ui.VpnViewModel
 import com.veilvpn.android.ui.theme.VeilVpnTheme
 
@@ -64,6 +65,14 @@ class MainActivity : ComponentActivity() {
                 val editorTarget by viewModel.editorTarget.collectAsState()
 
                 when (val target = editorTarget) {
+                    EditorTarget.ScanQr -> {
+                        QrScannerScreen(
+                            onProfileScanned = { scannedProfile ->
+                                viewModel.openEditEditor(scannedProfile)
+                            },
+                            onCancel = { viewModel.closeEditor() }
+                        )
+                    }
                     is EditorTarget.Edit -> {
                         ProfileEditorScreen(
                             initialProfile = target.profile,
@@ -94,6 +103,7 @@ class MainActivity : ComponentActivity() {
                             onConnect = { profile -> requestVpnAndConnect(profile) },
                             onDisconnect = { viewModel.disconnect() },
                             onAddProfile = { type -> viewModel.openCreateEditor(type) },
+                            onScanWireGuardQr = { viewModel.openQrScanner() },
                             onImportWireGuardConf = { name, conf -> viewModel.importWireGuardConf(name, conf) },
                             onEditProfile = { viewModel.openEditEditor(it) },
                             onDeleteProfile = { viewModel.deleteProfile(it.id) }
