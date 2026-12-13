@@ -1,0 +1,66 @@
+services:
+  veiltls:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: veilvpn/veiltls-server:1.0.0
+    container_name: veiltls-server
+    restart: unless-stopped
+    ports:
+      - "443:443/tcp"
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./config.yaml:/etc/veiltls/config.yaml:ro
+      - ./certs:/etc/veiltls/certs:ro
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.rp_filter=1
+      - net.ipv4.conf.default.rp_filter=1
+      - net.ipv4.conf.all.accept_redirects=0
+      - net.ipv4.conf.default.accept_redirects=0
+      - net.ipv4.conf.all.send_redirects=0
+      - net.ipv4.conf.default.send_redirects=0
+      - net.ipv4.conf.all.accept_source_route=0
+      - net.ipv4.conf.default.accept_source_route=0
+      - net.ipv4.conf.all.route_localnet=0
+      - net.ipv4.conf.default.route_localnet=0
+      - net.ipv4.conf.all.log_martians=1
+      - net.ipv4.tcp_syncookies=1
+      - net.ipv4.icmp_echo_ignore_broadcasts=1
+      - net.ipv6.conf.all.disable_ipv6=1
+      - net.ipv6.conf.default.disable_ipv6=1
+    # Drop ALL Linux capabilities, then add ONLY the strict minimum required
+    # for TUN/nftables init, binding :443, and permanent UID/GID privilege drop to 65532.
+    # Once initialized (before accepting any TLS connection), veiltls-server permanently
+    # drops all capabilities and transitions to unprivileged UID/GID 65532 + PR_SET_NO_NEW_PRIVS.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_BIND_SERVICE
+      - SETUID
+      - SETGID
+    read_only: true
+    ipc: none
+    cgroup: private
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./seccomp-profile.json
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+      nofile:
+        soft: 4096
+        hard: 4096
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

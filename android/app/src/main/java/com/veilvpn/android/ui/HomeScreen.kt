@@ -1,0 +1,507 @@
+package com.veilvpn.android.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Https
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.VpnKey
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import com.veilvpn.android.model.AppRoutingMode
+import com.veilvpn.android.model.ConnectionStatus
+import com.veilvpn.android.model.DnsRoutingMode
+import com.veilvpn.android.model.TunnelState
+import com.veilvpn.android.model.VpnProfile
+import com.veilvpn.android.model.VpnType
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HomeScreen(
+    profiles: List<VpnProfile>,
+    tunnelState: TunnelState,
+    storageError: String? = null,
+    onConnect: (VpnProfile) -> Unit,
+    onDisconnect: () -> Unit,
+    onAddProfile: (VpnType) -> Unit,
+    onImportWireGuardConf: (String, String) -> Result<VpnProfile>,
+    onEditProfile: (VpnProfile) -> Unit,
+    onDeleteProfile: (VpnProfile) -> Unit
+) {
+    var showAddMenu by remember { mutableStateOf(false) }
+    var showImportDialog by remember { mutableStateOf(false) }
+    var deleteCandidate by remember { mutableStateOf<VpnProfile?>(null) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text("VeilVPN", fontWeight = FontWeight.Bold)
+                            Text(
+                                "WireGuard + HTTPS/443 Stealth",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            Column(horizontalAlignment = Alignment.End) {
+                DropdownMenu(
+                    expanded = showAddMenu,
+                    onDismissRequest = { showAddMenu = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("New HTTPS/443 (VeilTLS)") },
+                        leadingIcon = { Icon(Icons.Default.Https, contentDescription = null) },
+                        onClick = {
+                            showAddMenu = false
+                            onAddProfile(VpnType.VEIL_TLS)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("New WireGuard Tunnel") },
+                        leadingIcon = { Icon(Icons.Default.VpnKey, contentDescription = null) },
+                        onClick = {
+                            showAddMenu = false
+                            onAddProfile(VpnType.WIREGUARD)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Import WireGuard .conf") },
+                        leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
+                        onClick = {
+                            showAddMenu = false
+                            showImportDialog = true
+                        }
+                    )
+                }
+                FloatingActionButton(onClick = { showAddMenu = true }) {
+                    Icon(Icons.Default.Add, contentDescription = "Add VPN Profile")
+                }
+            }
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                StatusCard(
+                    state = tunnelState,
+                    onDisconnect = onDisconnect
+                )
+            }
+
+            if (storageError != null) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                    ) {
+                        Text(
+                            text = storageError,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
+
+            item {
+                Text(
+                    text = "VPN Profiles (${profiles.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+
+            if (profiles.isEmpty()) {
+                item {
+                    EmptyProfilesCard(
+                        onAddVeilTls = { onAddProfile(VpnType.VEIL_TLS) },
+                        onAddWireGuard = { onAddProfile(VpnType.WIREGUARD) }
+                    )
+                }
+            } else {
+                items(profiles, key = { it.id }) { profile ->
+                    val isActive = tunnelState.activeProfileId == profile.id &&
+                        (tunnelState.status == ConnectionStatus.CONNECTED || tunnelState.status == ConnectionStatus.CONNECTING)
+                    ProfileCard(
+                        profile = profile,
+                        isActive = isActive,
+                        onToggle = {
+                            if (isActive) onDisconnect() else onConnect(profile)
+                        },
+                        onEdit = { onEditProfile(profile) },
+                        onDelete = { deleteCandidate = profile }
+                    )
+                }
+            }
+
+            item { Spacer(Modifier.height(80.dp)) }
+        }
+    }
+
+    if (showImportDialog) {
+        ImportWireGuardDialog(
+            onImport = { name, conf -> onImportWireGuardConf(name, conf) },
+            onDismiss = { showImportDialog = false }
+        )
+    }
+
+    deleteCandidate?.let { candidate ->
+        AlertDialog(
+            onDismissRequest = { deleteCandidate = null },
+            title = { Text("Delete profile?") },
+            text = { Text("Remove \"${candidate.name}\" and its stored keys from this device?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteProfile(candidate)
+                    deleteCandidate = null
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteCandidate = null }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun StatusCard(state: TunnelState, onDisconnect: () -> Unit) {
+    val (statusLabel, accentColor) = when (state.status) {
+        ConnectionStatus.CONNECTED -> "Connected" to Color(0xFF22C55E)
+        ConnectionStatus.CONNECTING -> "Connecting…" to Color(0xFFF59E0B)
+        ConnectionStatus.ERROR -> "Error" to MaterialTheme.colorScheme.error
+        ConnectionStatus.DISCONNECTED -> "Disconnected" to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Shield,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(32.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = statusLabel,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = accentColor
+                        )
+                        Text(
+                            text = state.activeProfileName ?: "Select a WireGuard or HTTPS/443 profile below",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (state.status == ConnectionStatus.CONNECTED || state.status == ConnectionStatus.CONNECTING) {
+                    Button(
+                        onClick = onDisconnect,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    ) {
+                        Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Stop")
+                    }
+                }
+            }
+
+            if (state.status == ConnectionStatus.CONNECTED) {
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Mode: ${if (state.activeVpnType == VpnType.VEIL_TLS) "HTTPS/443 (VeilTLS)" else "WireGuard"}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    state.assignedIp?.let {
+                        Text(text = "Tunnel IP: $it", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                state.activeDnsSummary?.let {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "DNS: $it",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Down: ${formatBytes(state.stats.rxBytes)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    Text(
+                        text = "Up: ${formatBytes(state.stats.txBytes)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            state.errorMessage?.let { err ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProfileCard(
+    profile: VpnProfile,
+    isActive: Boolean,
+    onToggle: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val endpointText = when (profile.type) {
+        VpnType.WIREGUARD -> profile.wireGuard?.endpoint.orEmpty()
+        VpnType.VEIL_TLS -> "${profile.veilTls?.serverHost.orEmpty()}:${profile.veilTls?.serverPort ?: 443}"
+    }
+    val appSummary = when (profile.routing.appRoutingMode) {
+        AppRoutingMode.ALL_APPS -> "All Apps"
+        AppRoutingMode.INCLUDE_SELECTED -> "Only ${profile.routing.selectedPackages.size} Apps"
+        AppRoutingMode.EXCLUDE_SELECTED -> "Exclude ${profile.routing.selectedPackages.size} Apps"
+    }
+    val ipSummary = if (profile.routing.includedCidrs == listOf("0.0.0.0/0") && profile.routing.excludedCidrs.isEmpty()) {
+        "All IPv4"
+    } else {
+        "Split IP (${profile.routing.includedCidrs.size} in / ${profile.routing.excludedCidrs.size} out)"
+    }
+    val dnsSummary = when (profile.routing.dnsRoutingMode) {
+        DnsRoutingMode.VPN_SERVER -> "DNS: Over VPN"
+        DnsRoutingMode.VPN_CUSTOM -> "DNS: Custom VPN"
+        DnsRoutingMode.BYPASS_VPN -> "DNS: Bypass"
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = profile.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = endpointText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onEdit) {
+                        Icon(Icons.Default.Edit, contentDescription = "Edit")
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete")
+                    }
+                    Button(onClick = onToggle) {
+                        Text(if (isActive) "Disconnect" else "Connect")
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                AssistChip(
+                    onClick = onEdit,
+                    label = {
+                        Text(if (profile.type == VpnType.VEIL_TLS) "HTTPS/443 VeilTLS" else "WireGuard")
+                    }
+                )
+                AssistChip(onClick = onEdit, label = { Text(appSummary) })
+                AssistChip(onClick = onEdit, label = { Text(ipSummary) })
+                AssistChip(onClick = onEdit, label = { Text(dnsSummary) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyProfilesCard(
+    onAddVeilTls: () -> Unit,
+    onAddWireGuard: () -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("No VPN profiles yet", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Create a key-authenticated HTTPS/443 (VeilTLS) profile for your Go server, or add a standard WireGuard tunnel with full app, IP, and DNS routing controls.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(onClick = onAddVeilTls, modifier = Modifier.weight(1f)) {
+                    Text("Add HTTPS/443")
+                }
+                OutlinedButton(onClick = onAddWireGuard, modifier = Modifier.weight(1f)) {
+                    Text("Add WireGuard")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImportWireGuardDialog(
+    onImport: (String, String) -> Result<VpnProfile>,
+    onDismiss: () -> Unit
+) {
+    var name by remember { mutableStateOf("WireGuard Tunnel") }
+    var confText by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Import WireGuard .conf") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Profile Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = confText,
+                    onValueChange = {
+                        confText = it
+                        error = null
+                    },
+                    label = { Text("Paste [Interface] / [Peer] config") },
+                    keyboardOptions = KeyboardOptions(
+                        autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Password
+                    ),
+                    minLines = 6,
+                    maxLines = 10,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                error?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val res = onImport(name, confText)
+                if (res.isSuccess) {
+                    onDismiss()
+                } else {
+                    error = res.exceptionOrNull()?.message ?: "Invalid WireGuard config"
+                }
+            }) { Text("Import") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024) return String.format("%.1f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024) return String.format("%.2f MB", mb)
+    return String.format("%.2f GB", mb / 1024.0)
+}

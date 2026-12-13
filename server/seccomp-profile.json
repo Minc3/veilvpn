@@ -1,0 +1,53 @@
+{
+  "defaultAction": "SCMP_ACT_ERRNO",
+  "defaultErrnoRet": 1,
+  "archMap": [
+    {
+      "architecture": "SCMP_ARCH_X86_64",
+      "subArchitectures": []
+    },
+    {
+      "architecture": "SCMP_ARCH_AARCH64",
+      "subArchitectures": []
+    }
+  ],
+  "syscalls": [
+    {
+      "names": [
+        "accept", "accept4", "access", "arch_prctl", "bind", "brk",
+        "capget", "capset", "chdir", "clock_gettime", "clock_nanosleep",
+        "close", "close_range", "connect", "dup", "dup2", "dup3",
+        "epoll_create", "epoll_create1", "epoll_ctl", "epoll_pwait", "epoll_pwait2", "epoll_wait",
+        "eventfd", "eventfd2", "execve", "exit", "exit_group",
+        "faccessat", "faccessat2", "fcntl", "fstat", "fstatfs", "futex",
+        "getcwd", "getdents", "getdents64", "getegid", "geteuid", "getgid", "getgroups",
+        "getpeername", "getpid", "getppid", "getrandom", "getrlimit", "getsockname",
+        "getsockopt", "gettid", "gettimeofday", "getuid",
+        "ioctl", "listen", "lseek", "madvise", "membarrier", "mmap", "mprotect",
+        "mremap", "munmap", "nanosleep", "newfstatat", "open", "openat", "openat2",
+        "pipe", "pipe2", "poll", "ppoll", "prctl", "pread64", "prlimit64",
+        "pselect6", "read", "readlink", "readlinkat", "recvfrom", "recvmmsg", "recvmsg",
+        "restart_syscall", "rseq", "rt_sigaction", "rt_sigprocmask", "rt_sigreturn",
+        "sched_getaffinity", "sched_yield", "select", "sendmmsg", "sendmsg", "sendto",
+        "set_robust_list", "set_tid_address", "setgid", "setgroups", "setresgid",
+        "setresuid", "setrlimit", "setsockopt", "setuid", "shutdown", "sigaltstack", "socket",
+        "socketpair", "stat", "statfs", "statx", "tgkill", "tkill", "uname",
+        "vfork", "wait4", "waitid", "write", "writev"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "Allow thread/process clone ONLY without namespace-creation (CLONE_NEW*) flags",
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 2114060288,
+          "op": "SCMP_CMP_MASKED_EQ",
+          "valueTwo": 0
+        }
+      ]
+    }
+  ]
+}

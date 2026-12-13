@@ -1,0 +1,102 @@
+package com.veilvpn.android.model
+
+import kotlinx.serialization.Serializable
+import java.util.UUID
+
+@Serializable
+enum class VpnType {
+    WIREGUARD,
+    VEIL_TLS
+}
+
+@Serializable
+enum class AppRoutingMode {
+    /** Route all apps through the VPN (automatically excludes VeilVPN itself). */
+    ALL_APPS,
+    /** Route ONLY the selected apps through the VPN; all other apps bypass. */
+    INCLUDE_SELECTED,
+    /** Route all apps EXCEPT the selected apps through the VPN. */
+    EXCLUDE_SELECTED
+}
+
+@Serializable
+enum class DnsRoutingMode {
+    /** Route DNS queries over the VPN using server-provided (VeilTLS) or profile DNS (WireGuard). */
+    VPN_SERVER,
+    /** Route DNS queries over the VPN using the user's custom DNS server IPv4 addresses. */
+    VPN_CUSTOM,
+    /** Do not route DNS over the VPN; keep DNS on the underlying local/system network. */
+    BYPASS_VPN
+}
+
+@Serializable
+data class RoutingConfig(
+    val appRoutingMode: AppRoutingMode = AppRoutingMode.ALL_APPS,
+    val selectedPackages: List<String> = emptyList(),
+    val includedCidrs: List<String> = listOf("0.0.0.0/0"),
+    val excludedCidrs: List<String> = emptyList(),
+    val dnsRoutingMode: DnsRoutingMode = DnsRoutingMode.VPN_SERVER,
+    val customDnsServers: List<String> = listOf("1.1.1.1", "9.9.9.9")
+)
+
+@Serializable
+data class WireGuardConfig(
+    val privateKey: String = "",
+    val addresses: String = "10.0.0.2/32",
+    val dns: String = "1.1.1.1",
+    val mtu: Int = 1420,
+    val peerPublicKey: String = "",
+    val presharedKey: String = "",
+    val endpoint: String = "",
+    val persistentKeepalive: Int = 25
+)
+
+@Serializable
+data class VeilTlsConfig(
+    val serverHost: String = "",
+    val serverPort: Int = 443,
+    val sniHost: String = "",
+    val upgradePath: String = "/api/v1/sync",
+    val tokenHeader: String = "X-Veil-Token",
+    val responseHeader: String = "X-Veil-Session",
+    val serverPublicKey: String = "",
+    val clientPrivateKey: String = "",
+    val presharedKey: String = "",
+    /** Optional TLS SPKI pin in format "sha256/<base64>" (enables secure pinning / self-signed certs). */
+    val spkiPin: String = "",
+    val maxPadding: Int = 48
+)
+
+@Serializable
+data class VpnProfile(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val type: VpnType,
+    val wireGuard: WireGuardConfig? = null,
+    val veilTls: VeilTlsConfig? = null,
+    val routing: RoutingConfig = RoutingConfig()
+)
+
+enum class ConnectionStatus {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    ERROR
+}
+
+data class TrafficStats(
+    val rxBytes: Long = 0L,
+    val txBytes: Long = 0L
+)
+
+data class TunnelState(
+    val status: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val activeProfileId: String? = null,
+    val activeProfileName: String? = null,
+    val activeVpnType: VpnType? = null,
+    val assignedIp: String? = null,
+    val activeDnsSummary: String? = null,
+    val stats: TrafficStats = TrafficStats(),
+    val errorMessage: String? = null,
+    val connectedSinceMs: Long? = null
+)

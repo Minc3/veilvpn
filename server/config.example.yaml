@@ -1,0 +1,81 @@
+# VeilTLS v1 HTTPS/443 VPN Server Configuration
+# Copy to config.yaml and chmod 600 config.yaml
+# Generate keys using:
+#   docker compose run --rm veiltls keygen
+#   docker compose run --rm veiltls gen-psk
+
+listen_addr: ":443"
+
+tls:
+  # Use Let's Encrypt / ACME certificates for your domain in production.
+  # For testing, run ./scripts/gen-selfsigned.sh and pin the SPKI hash in the Android app.
+  cert_file: "/etc/veiltls/certs/fullchain.pem"
+  key_file: "/etc/veiltls/certs/privkey.pem"
+
+protocol:
+  # Replace with output of `veiltls-server keygen` (server private key)
+  server_private_key: "REPLACE_WITH_BASE64_X25519_SERVER_PRIVATE_KEY"
+  # Covert HTTPS upgrade path and header names (must match Android app profile)
+  upgrade_path: "/api/v1/sync"
+  token_header: "X-Veil-Token"
+  response_header: "X-Veil-Session"
+  max_clock_skew: 60s
+  max_padding: 48
+  keepalive_interval: 25s
+  idle_timeout: 90s
+
+tunnel:
+  interface_name: "veiltun0"
+  server_cidr: "10.88.0.1/24"
+  mtu: 1360
+  dns: "1.1.1.1"
+  enable_nat: true
+  # Leave empty to auto-detect container default egress interface (e.g. eth0)
+  egress_interface: ""
+  # Prevent connected VPN clients from communicating with each other
+  allow_peer_to_peer: false
+  # Block egress to host/LAN/cloud-metadata/loopback ranges by default
+  blocked_egress_cidrs:
+    - "0.0.0.0/8"
+    - "10.0.0.0/8"
+    - "100.64.0.0/10"
+    - "127.0.0.0/8"
+    - "169.254.0.0/16"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+    - "224.0.0.0/4"
+    - "240.0.0.0/4"
+
+security:
+  max_active_connections: 512
+  max_conns_per_ip: 16
+  conn_rate_per_ip_per_min: 60
+  conn_burst_per_ip: 20
+  auth_fail_rate_per_ip_per_min: 10
+  auth_fail_burst_per_ip: 5
+  replay_cache_max_entries: 65536
+  handshake_timeout: 10s
+  read_header_timeout: 10s
+  max_header_bytes: 8192
+
+decoy:
+  # Served transparently to browsers, scanners, and active probes
+  site_title: "Edge Status"
+  server_header: "nginx"
+  # Optional: serve a custom static website directory or reverse-proxy an upstream site
+  static_dir: ""
+  upstream_url: ""
+
+priv_drop:
+  # Permanently drop root & all Linux capabilities after TUN/NAT setup and :443 bind
+  enabled: true
+  uid: 65532
+  gid: 65532
+
+peers:
+  - name: "android-phone"
+    # Replace with client's X25519 public key (generated in Android app or via keygen)
+    public_key: "REPLACE_WITH_BASE64_X25519_CLIENT_PUBLIC_KEY"
+    # Optional 32-byte Base64 preshared key for post-quantum defense-in-depth
+    preshared_key: ""
+    assigned_ip: "10.88.0.2"

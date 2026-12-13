@@ -1,0 +1,33 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Go / Server
+server/bin/
+server/dist/
+server/certs/*.pem
+server/certs/*.key
+server/certs/*.crt
+server/config.yaml
+*.out
+coverage.txt
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/*.jks
+android/*.keystore
+android/captures/
+android/.cxx/
+
+# Release artifacts
+dist/
+*.apk
+*.aab
+*.sha256
