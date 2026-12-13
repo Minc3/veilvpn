@@ -12,6 +12,7 @@ import com.veilvpn.android.model.VpnType
 import com.veilvpn.android.routing.IPv4Cidr
 import com.wireguard.android.backend.Tunnel
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -26,15 +27,18 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * Pure, testable decision logic for Trusted Wi-Fi (SSID and/or local IPv4 subnet)
- * auto-pause / auto-resume transitions.
+ * Pure, testable decision logic for Trusted Wi-Fi auto-pause/resume AND conditional
+ * tunnel auto-switching (e.g. WireGuard by default, HTTPS/443 on specific Wi-Fi SSIDs/subnets).
  */
 internal object WifiAutoPauseLogic {
     enum class Action {
         NONE,
         PAUSE_ON_WIFI,
         UPDATE_PAUSED_LABEL,
-        SCHEDULE_RESUME
+        SCHEDULE_RESUME,
+        SWITCH_TO_FALLBACK,
+        UPDATE_SWITCH_REASON,
+        SCHEDULE_SWITCH_TO_PRIMARY
     }
 
     data class Decision(
@@ -42,6 +46,25 @@ internal object WifiAutoPauseLogic {
         val matchedLabel: String? = null,
         val clearManualOverride: Boolean = false
     )
+
+    private fun isSignalPending(
+        event: WifiSsidMonitor.WifiEvent.Connected,
+        ssids: List<String>,
+        subnets: List<String>,
+        activeLabel: String?
+    ): Boolean {
+        val ssidResolved = WifiSsidMonitor.normalizeSsid(event.ssid) != null
+        val subnetResolved = event.localIpv4Addresses.isNotEmpty()
+        val matchedOnSubnet = activeLabel != null &&
+            subnets.any { IPv4Cidr.parse(it)?.toString() == activeLabel }
+        return when {
+            matchedOnSubnet -> !subnetResolved && !(ssids.isNotEmpty() && ssidResolved)
+            activeLabel != null && ssids.isNotEmpty() ->
+                !ssidResolved && !(subnets.isNotEmpty() && subnetResolved)
+            else -> (ssids.isEmpty() || !ssidResolved) &&
+                (subnets.isEmpty() || !subnetResolved)
+        }
+    }
 
     fun evaluate(
         status: ConnectionStatus,
@@ -51,57 +74,100 @@ internal object WifiAutoPauseLogic {
         trustedSubnets: List<String>,
         pausedLabel: String?,
         manualOverrideActive: Boolean,
-        event: WifiSsidMonitor.WifiEvent
+        event: WifiSsidMonitor.WifiEvent,
+        primaryProfileId: String? = if (hasActiveProfile) "primary" else null,
+        runningProfileId: String? = primaryProfileId,
+        switchProfileId: String? = null,
+        switchSsids: List<String> = emptyList(),
+        switchSubnets: List<String> = emptyList(),
+        autoSwitchedReason: String? = null
     ): Decision {
-        if (!hasActiveProfile || (trustedSsids.isEmpty() && trustedSubnets.isEmpty())) {
+        val hasPauseRules = trustedSsids.isNotEmpty() || trustedSubnets.isNotEmpty()
+        val hasSwitchRules = switchProfileId != null &&
+            switchProfileId != primaryProfileId &&
+            (switchSsids.isNotEmpty() || switchSubnets.isNotEmpty())
+
+        if (!hasActiveProfile || primaryProfileId == null || (!hasPauseRules && !hasSwitchRules)) {
             return Decision(Action.NONE, clearManualOverride = event is WifiSsidMonitor.WifiEvent.Disconnected)
         }
+
+        val isPausableOrSwitchable = status == ConnectionStatus.CONNECTED ||
+            status == ConnectionStatus.CONNECTING ||
+            (status == ConnectionStatus.ERROR && wasConnectedBeforeError)
+        val isOnFallback = runningProfileId != null && runningProfileId != primaryProfileId
+
         return when (event) {
             is WifiSsidMonitor.WifiEvent.Connected -> {
-                val matched = WifiSsidMonitor.matchesTrustedNetwork(event, trustedSsids, trustedSubnets)
-                val ssidResolved = WifiSsidMonitor.normalizeSsid(event.ssid) != null
-                val subnetResolved = event.localIpv4Addresses.isNotEmpty()
-                val pausedOnSubnet = pausedLabel != null &&
-                    trustedSubnets.any { IPv4Cidr.parse(it)?.toString() == pausedLabel }
-
-                // Fail closed on untrusted Wi-Fi once a definitive non-matching signal is observed,
-                // while still avoiding flaps while the paused rule's own signal is temporarily pending.
-                val stillPending = when {
-                    pausedOnSubnet -> !subnetResolved && !(trustedSsids.isNotEmpty() && ssidResolved)
-                    pausedLabel != null && trustedSsids.isNotEmpty() ->
-                        !ssidResolved && !(trustedSubnets.isNotEmpty() && subnetResolved)
-                    else -> (trustedSsids.isEmpty() || !ssidResolved) &&
-                        (trustedSubnets.isEmpty() || !subnetResolved)
+                val pauseMatch = if (hasPauseRules) {
+                    WifiSsidMonitor.matchesTrustedNetwork(event, trustedSsids, trustedSubnets)
+                } else {
+                    null
+                }
+                val pauseStillPending = if (hasPauseRules) {
+                    isSignalPending(event, trustedSsids, trustedSubnets, pausedLabel)
+                } else {
+                    false
                 }
 
-                val clearOverride = manualOverrideActive && matched == null && !stillPending
+                val clearOverride = manualOverrideActive && pauseMatch == null && !pauseStillPending
                 val effectiveOverride = manualOverrideActive && !clearOverride
 
-                val isPausable = status == ConnectionStatus.CONNECTED ||
-                    status == ConnectionStatus.CONNECTING ||
-                    (status == ConnectionStatus.ERROR && wasConnectedBeforeError)
-
-                when {
-                    isPausable && matched != null && !effectiveOverride ->
-                        Decision(Action.PAUSE_ON_WIFI, matchedLabel = matched, clearManualOverride = clearOverride)
-                    status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI && matched == null -> {
-                        if (stillPending) {
-                            Decision(Action.NONE)
+                // Priority 1: Auto-disable (pause) on trusted Wi-Fi
+                if (pauseMatch != null) {
+                    if (status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI) {
+                        return if (pausedLabel != pauseMatch) {
+                            Decision(Action.UPDATE_PAUSED_LABEL, matchedLabel = pauseMatch, clearManualOverride = clearOverride)
                         } else {
-                            Decision(Action.SCHEDULE_RESUME, clearManualOverride = clearOverride)
+                            Decision(Action.NONE, clearManualOverride = clearOverride)
                         }
                     }
-                    status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI && matched != null && pausedLabel != matched ->
-                        Decision(Action.UPDATE_PAUSED_LABEL, matchedLabel = matched, clearManualOverride = clearOverride)
-                    else ->
-                        Decision(Action.NONE, clearManualOverride = clearOverride)
+                    if (isPausableOrSwitchable && !effectiveOverride) {
+                        return Decision(Action.PAUSE_ON_WIFI, matchedLabel = pauseMatch, clearManualOverride = clearOverride)
+                    }
+                } else if (status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI) {
+                    return if (pauseStillPending) {
+                        Decision(Action.NONE)
+                    } else {
+                        Decision(Action.SCHEDULE_RESUME, clearManualOverride = clearOverride)
+                    }
                 }
+
+                // Priority 2: Conditional auto-switch between primary and fallback tunnel (e.g. WG <-> HTTPS)
+                if (isPausableOrSwitchable) {
+                    if (hasSwitchRules) {
+                        val switchMatch = WifiSsidMonitor.matchesTrustedNetwork(event, switchSsids, switchSubnets)
+                        if (switchMatch != null) {
+                            return when {
+                                runningProfileId != switchProfileId ->
+                                    Decision(Action.SWITCH_TO_FALLBACK, matchedLabel = switchMatch, clearManualOverride = clearOverride)
+                                autoSwitchedReason != switchMatch ->
+                                    Decision(Action.UPDATE_SWITCH_REASON, matchedLabel = switchMatch, clearManualOverride = clearOverride)
+                                else ->
+                                    Decision(Action.NONE, clearManualOverride = clearOverride)
+                            }
+                        } else if (isOnFallback) {
+                            val switchPending = isSignalPending(event, switchSsids, switchSubnets, autoSwitchedReason)
+                            return if (switchPending) {
+                                Decision(Action.NONE, clearManualOverride = clearOverride)
+                            } else {
+                                Decision(Action.SCHEDULE_SWITCH_TO_PRIMARY, clearManualOverride = clearOverride)
+                            }
+                        }
+                    } else if (isOnFallback) {
+                        return Decision(Action.SCHEDULE_SWITCH_TO_PRIMARY, clearManualOverride = clearOverride)
+                    }
+                }
+
+                Decision(Action.NONE, clearManualOverride = clearOverride)
             }
             WifiSsidMonitor.WifiEvent.Disconnected -> {
-                if (status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI) {
-                    Decision(Action.SCHEDULE_RESUME, clearManualOverride = true)
-                } else {
-                    Decision(Action.NONE, clearManualOverride = true)
+                when {
+                    status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI ->
+                        Decision(Action.SCHEDULE_RESUME, clearManualOverride = true)
+                    isOnFallback && isPausableOrSwitchable ->
+                        Decision(Action.SCHEDULE_SWITCH_TO_PRIMARY, clearManualOverride = true)
+                    else ->
+                        Decision(Action.NONE, clearManualOverride = true)
                 }
             }
         }
@@ -110,8 +176,8 @@ internal object WifiAutoPauseLogic {
 
 /**
  * Unified VPN orchestrator handling both WireGuard and VeilTLS (HTTPS/443) tunnels
- * cleanly within one native Android application with atomic, serialized state transitions
- * and automatic pause/resume on trusted Wi-Fi SSIDs or local IPv4 subnets.
+ * cleanly within one native Android application with atomic, serialized state transitions,
+ * automatic pause/resume on trusted Wi-Fi, and conditional tunnel auto-switching.
  */
 class VpnManager(
     private val context: Context,
@@ -124,22 +190,30 @@ class VpnManager(
 
     private val opMutex = Mutex()
     private val wgController = WireGuardController(context.applicationContext)
-    private val wifiMonitor = WifiSsidMonitor(context.applicationContext) { event ->
-        onWifiEvent(event)
+    private val wifiMonitor = WifiSsidMonitor(context.applicationContext) { event, eventSeq ->
+        onWifiEvent(event, monitorEventSeq = eventSeq)
     }
 
-    /** Leaf lock guarding atomic (ownerSeq, _state, auto-pause metadata, resumeDebounceJob) reads/writes.
-     *  Never held across I/O, opMutex, or tunEstablishLock. */
+    /** Leaf lock guarding atomic (ownerSeq, _state, auto-pause/auto-switch metadata, pendingTransitionJob)
+     *  reads/writes. Never held across I/O, opMutex, wifiServiceLock, or tunEstablishLock. */
     private val stateLock = Any()
     private var ownerSeq = 0L
-    private var activeProfileId: String? = null
+    private var primaryProfileId: String? = null
+    private var primaryProfileName: String? = null
+    private var runningProfileId: String? = null
     private var activeTrustedSsids: List<String> = emptyList()
     private var activeTrustedSubnets: List<String> = emptyList()
+    private var activeSwitchProfileId: String? = null
+    private var activeSwitchSsids: List<String> = emptyList()
+    private var activeSwitchSubnets: List<String> = emptyList()
     private var pausedForLabel: String? = null
+    private var autoSwitchedReason: String? = null
     private var manualOverrideActive: Boolean = false
     private var wasConnectedForOwner: Boolean = false
     private var lastWifiEvent: WifiSsidMonitor.WifiEvent = WifiSsidMonitor.WifiEvent.Disconnected
-    private var resumeDebounceJob: Job? = null
+    private var lastMonitorEventSeq: Long = 0L
+    private var pendingTransitionJob: Job? = null
+    private var pendingTransitionKind: WifiAutoPauseLogic.Action? = null
 
     /** Serializes WifiSsidMonitor & WifiAutoPauseService start/stop transitions.
      *  Lock order: opMutex / sessionLock -> wifiServiceLock -> stateLock / wifiMonitor.lock. */
@@ -156,80 +230,108 @@ class VpnManager(
     private var wgStatsJob: Job? = null
 
     fun connect(profile: VpnProfile) {
-        synchronized(stateLock) { cancelResumeDebounceLocked() }
+        synchronized(stateLock) { cancelPendingTransitionLocked() }
         scope.launch {
             opMutex.withLock {
                 val currentWifi = WifiSsidMonitor.readCurrentWifiState(context)
-                val (newOwner, stopVeilTls, hasTrustedRules) = synchronized(stateLock) {
+
+                // If the user connects a primary profile while already on a Wi-Fi SSID/subnet that
+                // triggers its fallback profile (e.g., WireGuard -> HTTPS/443), pick the fallback immediately.
+                val sanitizedSwitchId = profile.routing.autoSwitchProfileId?.takeIf { it != profile.id }
+                val fallbackProfile = sanitizedSwitchId?.let { profileLookup(it) }
+                val hasSwitchCondition = fallbackProfile != null &&
+                    (profile.routing.autoSwitchSsids.isNotEmpty() || profile.routing.autoSwitchSubnets.isNotEmpty())
+
+                val plan = synchronized(stateLock) {
                     val prev = _state.value
                     val shouldStopVeil = prev.activeVpnType == VpnType.VEIL_TLS &&
                         prev.status != ConnectionStatus.DISCONNECTED &&
                         prev.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI
+
+                    val effectiveWifi = mergeConnectedWifi(currentWifi, lastWifiEvent)
                     val ssids = profile.routing.autoDisableSsids
                     val subnets = profile.routing.autoDisableSubnets
-                    val currentMatch = (currentWifi as? WifiSsidMonitor.WifiEvent.Connected)?.let {
+                    val switchSsids = profile.routing.autoSwitchSsids
+                    val switchSubnets = profile.routing.autoSwitchSubnets
+
+                    val pauseMatch = (effectiveWifi as? WifiSsidMonitor.WifiEvent.Connected)?.let {
                         WifiSsidMonitor.matchesTrustedNetwork(it, ssids, subnets)
                     }
-                    val cachedMatch = if (currentWifi is WifiSsidMonitor.WifiEvent.Connected) {
-                        (lastWifiEvent as? WifiSsidMonitor.WifiEvent.Connected)?.let {
-                            WifiSsidMonitor.matchesTrustedNetwork(it, ssids, subnets)
-                        }
+                    val wasPausedSameProfile = prev.status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI &&
+                        primaryProfileId == profile.id
+
+                    val initialSwitchMatch = if (hasSwitchCondition && effectiveWifi is WifiSsidMonitor.WifiEvent.Connected) {
+                        WifiSsidMonitor.matchesTrustedNetwork(effectiveWifi, switchSsids, switchSubnets)
                     } else {
                         null
                     }
-                    val wasPausedSameProfile = prev.status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI &&
-                        prev.activeProfileId == profile.id
+                    val chosen = if (initialSwitchMatch != null && fallbackProfile != null) fallbackProfile else profile
+                    val chosenReason = if (chosen.id != profile.id) initialSwitchMatch else null
 
                     ownerSeq++
                     val nextOwner = ownerSeq
-                    activeProfileId = profile.id
+                    primaryProfileId = profile.id
+                    primaryProfileName = profile.name
+                    runningProfileId = chosen.id
                     activeTrustedSsids = ssids
                     activeTrustedSubnets = subnets
+                    activeSwitchProfileId = if (fallbackProfile != null) fallbackProfile.id else null
+                    activeSwitchSsids = if (fallbackProfile != null) switchSsids else emptyList()
+                    activeSwitchSubnets = if (fallbackProfile != null) switchSubnets else emptyList()
                     pausedForLabel = null
-                    manualOverrideActive = (currentMatch != null) || (cachedMatch != null) || wasPausedSameProfile
+                    autoSwitchedReason = chosenReason
+                    manualOverrideActive = (pauseMatch != null) || wasPausedSameProfile
                     wasConnectedForOwner = false
-                    lastWifiEvent = when {
-                        currentWifi is WifiSsidMonitor.WifiEvent.Connected && currentWifi.ssid == null -> {
-                            val prevSsid = (lastWifiEvent as? WifiSsidMonitor.WifiEvent.Connected)?.ssid
-                            currentWifi.copy(ssid = prevSsid)
-                        }
-                        else -> currentWifi
-                    }
-                    cancelResumeDebounceLocked()
+                    lastWifiEvent = effectiveWifi
+                    cancelPendingTransitionLocked()
+
                     _state.value = TunnelState(
                         status = ConnectionStatus.CONNECTING,
-                        activeProfileId = profile.id,
-                        activeProfileName = profile.name,
-                        activeVpnType = profile.type
+                        activeProfileId = chosen.id,
+                        activeProfileName = chosen.name,
+                        activeVpnType = chosen.type,
+                        primaryProfileId = profile.id,
+                        primaryProfileName = profile.name,
+                        autoSwitchedReason = chosenReason
                     )
-                    val hasRules = ssids.isNotEmpty() || subnets.isNotEmpty()
-                    Triple(nextOwner, shouldStopVeil, hasRules)
+                    ConnectPlan(nextOwner, shouldStopVeil, hasAnyWifiRulesLocked(), chosen, chosenReason)
                 }
 
-                stopExistingOutsideStateLock(newOwner, stopVeilTls)
+                stopExistingOutsideStateLock(plan.ownerToken, plan.stopVeilTls)
 
-                if (hasTrustedRules) {
-                    startOrUpdateWifiMonitorService(
-                        text = formatArmedNotificationText(
+                if (plan.hasWifiRules) {
+                    val monitorText = if (plan.switchReason != null) {
+                        "${plan.targetProfile.name} active (auto-switched on ${plan.switchReason})"
+                    } else {
+                        formatArmedNotificationText(
                             profile.routing.autoDisableSsids,
-                            profile.routing.autoDisableSubnets
-                        ),
-                        isPaused = false
-                    )
+                            profile.routing.autoDisableSubnets,
+                            hasSwitchCondition
+                        )
+                    }
+                    startOrUpdateWifiMonitorService(text = monitorText, isPaused = false)
                 } else {
                     stopWifiMonitorAndService()
                 }
 
-                when (profile.type) {
-                    VpnType.WIREGUARD -> connectWireGuardLocked(profile, newOwner)
-                    VpnType.VEIL_TLS -> connectVeilTlsLocked(profile, newOwner)
+                when (plan.targetProfile.type) {
+                    VpnType.WIREGUARD -> connectWireGuardLocked(plan.targetProfile, plan.ownerToken)
+                    VpnType.VEIL_TLS -> connectVeilTlsLocked(plan.targetProfile, plan.ownerToken)
                 }
             }
         }
     }
 
+    private data class ConnectPlan(
+        val ownerToken: Long,
+        val stopVeilTls: Boolean,
+        val hasWifiRules: Boolean,
+        val targetProfile: VpnProfile,
+        val switchReason: String?
+    )
+
     fun disconnect() {
-        synchronized(stateLock) { cancelResumeDebounceLocked() }
+        synchronized(stateLock) { cancelPendingTransitionLocked() }
         scope.launch {
             opMutex.withLock {
                 val (newOwner, stopVeilTls) = synchronized(stateLock) {
@@ -239,7 +341,6 @@ class VpnManager(
                         prev.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI
                     ownerSeq++
                     val nextOwner = ownerSeq
-                    cancelResumeDebounceLocked()
                     clearAutoPauseTrackingLocked()
                     _state.value = TunnelState(status = ConnectionStatus.DISCONNECTED)
                     nextOwner to shouldStopVeil
@@ -251,119 +352,236 @@ class VpnManager(
     }
 
     fun onProfileDeleted(profileId: String) {
-        val shouldDisconnect = synchronized(stateLock) {
-            activeProfileId == profileId || _state.value.activeProfileId == profileId
-        }
-        if (shouldDisconnect) {
-            disconnect()
+        scope.launch {
+            opMutex.withLock {
+                var disconnectPlan: Pair<Long, Boolean>? = null
+                var shouldStopMonitor = false
+
+                synchronized(stateLock) {
+                    val affectsActive = primaryProfileId == profileId ||
+                        runningProfileId == profileId ||
+                        _state.value.activeProfileId == profileId
+                    if (affectsActive) {
+                        val prev = _state.value
+                        val shouldStopVeil = prev.activeVpnType == VpnType.VEIL_TLS &&
+                            prev.status != ConnectionStatus.DISCONNECTED &&
+                            prev.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI
+                        ownerSeq++
+                        clearAutoPauseTrackingLocked()
+                        _state.value = TunnelState(status = ConnectionStatus.DISCONNECTED)
+                        disconnectPlan = ownerSeq to shouldStopVeil
+                        shouldStopMonitor = true
+                    } else if (activeSwitchProfileId == profileId) {
+                        activeSwitchProfileId = null
+                        activeSwitchSsids = emptyList()
+                        activeSwitchSubnets = emptyList()
+                        shouldStopMonitor = !hasAnyWifiRulesLocked()
+                    }
+                }
+
+                disconnectPlan?.let { (nextOwner, stopVeilTls) ->
+                    stopExistingOutsideStateLock(nextOwner, stopVeilTls)
+                }
+                if (shouldStopMonitor) {
+                    stopWifiMonitorAndService()
+                }
+            }
         }
     }
 
     fun onProfileUpdated(profile: VpnProfile) {
         scope.launch {
             var shouldEvaluateWifi = false
-            var shouldResumeNow = false
+            var shouldResumePrimaryNow = false
+            var shouldSwitchToPrimaryNow = false
             var shouldStopMonitor = false
-            var ssids: List<String> = emptyList()
-            var subnets: List<String> = emptyList()
             var isPaused = false
-            var pausedName: String? = null
+            var monitorText = ""
 
             opMutex.withLock {
+                val sanitizedSwitchId = profile.routing.autoSwitchProfileId?.takeIf { it != profile.id }
+                val fallbackExists = sanitizedSwitchId != null && profileLookup(sanitizedSwitchId) != null
+                val currentWifi = WifiSsidMonitor.readCurrentWifiState(context)
+
                 synchronized(stateLock) {
-                    if (activeProfileId != profile.id) return@synchronized
+                    if (primaryProfileId != profile.id) return@synchronized
+                    primaryProfileName = profile.name
                     activeTrustedSsids = profile.routing.autoDisableSsids
                     activeTrustedSubnets = profile.routing.autoDisableSubnets
-                    ssids = activeTrustedSsids
-                    subnets = activeTrustedSubnets
+                    activeSwitchProfileId = if (fallbackExists) sanitizedSwitchId else null
+                    activeSwitchSsids = if (fallbackExists) profile.routing.autoSwitchSsids else emptyList()
+                    activeSwitchSubnets = if (fallbackExists) profile.routing.autoSwitchSubnets else emptyList()
+
                     val cur = _state.value
                     isPaused = cur.status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI
-                    pausedName = pausedForLabel
-                    if (ssids.isEmpty() && subnets.isEmpty()) {
+                    val pausedName = pausedForLabel
+                    val hasRules = hasAnyWifiRulesLocked()
+                    val onFallback = runningProfileId != null && runningProfileId != primaryProfileId
+                    val hasSwitch = activeSwitchProfileId != null &&
+                        (activeSwitchSsids.isNotEmpty() || activeSwitchSubnets.isNotEmpty())
+
+                    if (!hasRules) {
                         shouldStopMonitor = true
                         if (isPaused) {
-                            shouldResumeNow = true
+                            shouldResumePrimaryNow = true
+                        } else if (onFallback) {
+                            shouldSwitchToPrimaryNow = true
                         }
                     } else {
+                        val effectiveWifi = mergeConnectedWifi(currentWifi, lastWifiEvent)
+                        val pauseMatchesNow = (effectiveWifi as? WifiSsidMonitor.WifiEvent.Connected)?.let {
+                            WifiSsidMonitor.matchesTrustedNetwork(it, activeTrustedSsids, activeTrustedSubnets) != null
+                        } ?: false
+                        val pauseAppliesNow = pauseMatchesNow && !manualOverrideActive
+                        // Only switch straight back to primary if Auto-Switch was disabled AND we don't
+                        // immediately need to pause on a newly added trusted Wi-Fi rule.
+                        if (onFallback && !hasSwitch && !pauseAppliesNow) {
+                            shouldSwitchToPrimaryNow = true
+                        }
                         shouldEvaluateWifi = true
+                        monitorText = when {
+                            isPaused && pausedName != null ->
+                                "Paused on $pausedName — will auto-resume when disconnected"
+                            onFallback && autoSwitchedReason != null ->
+                                "${cur.activeProfileName ?: "Fallback"} active (auto-switched on $autoSwitchedReason)"
+                            else ->
+                                formatArmedNotificationText(activeTrustedSsids, activeTrustedSubnets, hasSwitch)
+                        }
                     }
                 }
 
-                if (shouldStopMonitor && !shouldResumeNow) {
+                if (shouldStopMonitor && !shouldResumePrimaryNow && !shouldSwitchToPrimaryNow) {
                     stopWifiMonitorAndService()
                 } else if (shouldEvaluateWifi) {
-                    startOrUpdateWifiMonitorService(
-                        text = if (isPaused && pausedName != null) {
-                            "Paused on $pausedName — will auto-resume when disconnected"
-                        } else {
-                            formatArmedNotificationText(ssids, subnets)
-                        },
-                        isPaused = isPaused
-                    )
+                    startOrUpdateWifiMonitorService(text = monitorText, isPaused = isPaused)
                 }
             }
 
-            if (shouldResumeNow) {
-                resumeFromTrustedWifi(immediate = true)
-            } else if (shouldEvaluateWifi) {
-                onWifiEvent(WifiSsidMonitor.readCurrentWifiState(context))
+            when {
+                shouldResumePrimaryNow -> resumeFromTrustedWifi(immediate = true)
+                shouldSwitchToPrimaryNow -> switchToPrimary(immediate = true)
+                shouldEvaluateWifi -> {
+                    val seqBefore = synchronized(stateLock) { lastMonitorEventSeq }
+                    val fresh = WifiSsidMonitor.readCurrentWifiState(context)
+                    onWifiEvent(fresh, monitorEventSeq = 0L, expectedSeqIfSynthetic = seqBefore)
+                }
             }
         }
     }
 
-    private fun onWifiEvent(event: WifiSsidMonitor.WifiEvent) {
-        synchronized(stateLock) {
-            lastWifiEvent = event
+    private fun onWifiEvent(
+        event: WifiSsidMonitor.WifiEvent,
+        monitorEventSeq: Long,
+        expectedSeqIfSynthetic: Long = 0L
+    ) {
+        val effectiveEvent: WifiSsidMonitor.WifiEvent
+        val expectedSeq: Long
+        val accepted = synchronized(stateLock) {
+            if (monitorEventSeq > 0L) {
+                if (monitorEventSeq <= lastMonitorEventSeq) {
+                    effectiveEvent = event
+                    expectedSeq = monitorEventSeq
+                    false
+                } else {
+                    lastMonitorEventSeq = monitorEventSeq
+                    lastWifiEvent = event
+                    effectiveEvent = event
+                    expectedSeq = monitorEventSeq
+                    true
+                }
+            } else {
+                if (lastMonitorEventSeq != expectedSeqIfSynthetic) {
+                    effectiveEvent = event
+                    expectedSeq = expectedSeqIfSynthetic
+                    false
+                } else {
+                    val merged = mergeConnectedWifi(event, lastWifiEvent)
+                    lastWifiEvent = merged
+                    effectiveEvent = merged
+                    expectedSeq = expectedSeqIfSynthetic
+                    true
+                }
+            }
         }
+        if (!accepted) return
         scope.launch(wifiEventDispatcher) {
+            var updatedText: String? = null
+            var updatedIsPaused = false
+
             val decision = synchronized(stateLock) {
+                if (lastMonitorEventSeq != expectedSeq) {
+                    return@launch
+                }
                 val cur = _state.value
                 val d = WifiAutoPauseLogic.evaluate(
                     status = cur.status,
                     wasConnectedBeforeError = wasConnectedForOwner,
-                    hasActiveProfile = activeProfileId != null,
+                    hasActiveProfile = primaryProfileId != null,
                     trustedSsids = activeTrustedSsids,
                     trustedSubnets = activeTrustedSubnets,
                     pausedLabel = pausedForLabel,
                     manualOverrideActive = manualOverrideActive,
-                    event = event
+                    event = effectiveEvent,
+                    primaryProfileId = primaryProfileId,
+                    runningProfileId = runningProfileId,
+                    switchProfileId = activeSwitchProfileId,
+                    switchSsids = activeSwitchSsids,
+                    switchSubnets = activeSwitchSubnets,
+                    autoSwitchedReason = autoSwitchedReason
                 )
                 if (d.clearManualOverride) {
                     manualOverrideActive = false
                 }
-                if (d.action == WifiAutoPauseLogic.Action.UPDATE_PAUSED_LABEL && d.matchedLabel != null) {
-                    pausedForLabel = d.matchedLabel
-                    _state.value = cur.copy(pausedSsid = d.matchedLabel)
-                }
-                if (d.action == WifiAutoPauseLogic.Action.PAUSE_ON_WIFI ||
-                    d.action == WifiAutoPauseLogic.Action.UPDATE_PAUSED_LABEL
-                ) {
-                    cancelResumeDebounceLocked()
-                } else if (d.action == WifiAutoPauseLogic.Action.NONE &&
-                    event is WifiSsidMonitor.WifiEvent.Connected &&
-                    cur.status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI &&
-                    WifiSsidMonitor.matchesTrustedNetwork(event, activeTrustedSsids, activeTrustedSubnets) != null
-                ) {
-                    cancelResumeDebounceLocked()
+                when (d.action) {
+                    WifiAutoPauseLogic.Action.UPDATE_PAUSED_LABEL -> {
+                        if (d.matchedLabel != null) {
+                            pausedForLabel = d.matchedLabel
+                            _state.value = cur.copy(pausedSsid = d.matchedLabel)
+                            updatedText = "Paused on ${d.matchedLabel} — will auto-resume when disconnected"
+                            updatedIsPaused = true
+                        }
+                        cancelPendingTransitionLocked()
+                    }
+                    WifiAutoPauseLogic.Action.UPDATE_SWITCH_REASON -> {
+                        if (d.matchedLabel != null) {
+                            autoSwitchedReason = d.matchedLabel
+                            _state.value = cur.copy(autoSwitchedReason = d.matchedLabel)
+                            updatedText = "${cur.activeProfileName ?: "Fallback"} active (auto-switched on ${d.matchedLabel})"
+                            updatedIsPaused = false
+                        }
+                        cancelPendingTransitionLocked()
+                    }
+                    WifiAutoPauseLogic.Action.PAUSE_ON_WIFI,
+                    WifiAutoPauseLogic.Action.SWITCH_TO_FALLBACK -> {
+                        cancelPendingTransitionLocked()
+                    }
+                    WifiAutoPauseLogic.Action.NONE -> {
+                        // Cancel pending debounce if Wi-Fi returned to matching state (mesh AP roam)
+                        if (effectiveEvent is WifiSsidMonitor.WifiEvent.Connected) {
+                            val stillMatchesPaused = cur.status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI &&
+                                WifiSsidMonitor.matchesTrustedNetwork(effectiveEvent, activeTrustedSsids, activeTrustedSubnets) != null
+                            val stillMatchesFallback = runningProfileId != null &&
+                                runningProfileId != primaryProfileId &&
+                                WifiSsidMonitor.matchesTrustedNetwork(effectiveEvent, activeSwitchSsids, activeSwitchSubnets) != null
+                            if (stillMatchesPaused || stillMatchesFallback) {
+                                cancelPendingTransitionLocked()
+                            }
+                        }
+                    }
+                    else -> Unit
                 }
                 d
             }
 
             when (decision.action) {
-                WifiAutoPauseLogic.Action.PAUSE_ON_WIFI -> {
-                    autoPauseOnTrustedWifi()
+                WifiAutoPauseLogic.Action.PAUSE_ON_WIFI -> autoPauseOnTrustedWifi()
+                WifiAutoPauseLogic.Action.UPDATE_PAUSED_LABEL,
+                WifiAutoPauseLogic.Action.UPDATE_SWITCH_REASON -> {
+                    updatedText?.let { startOrUpdateWifiMonitorService(text = it, isPaused = updatedIsPaused) }
                 }
-                WifiAutoPauseLogic.Action.UPDATE_PAUSED_LABEL -> {
-                    decision.matchedLabel?.let { label ->
-                        startOrUpdateWifiMonitorService(
-                            text = "Paused on $label — will auto-resume when disconnected",
-                            isPaused = true
-                        )
-                    }
-                }
-                WifiAutoPauseLogic.Action.SCHEDULE_RESUME -> {
-                    resumeFromTrustedWifi(immediate = false)
-                }
+                WifiAutoPauseLogic.Action.SCHEDULE_RESUME -> resumeFromTrustedWifi(immediate = false)
+                WifiAutoPauseLogic.Action.SWITCH_TO_FALLBACK -> switchToFallback()
+                WifiAutoPauseLogic.Action.SCHEDULE_SWITCH_TO_PRIMARY -> switchToPrimary(immediate = false)
                 WifiAutoPauseLogic.Action.NONE -> Unit
             }
         }
@@ -377,39 +595,40 @@ class VpnManager(
                 val isPausable = cur.status == ConnectionStatus.CONNECTED ||
                     cur.status == ConnectionStatus.CONNECTING ||
                     (cur.status == ConnectionStatus.ERROR && wasConnectedForOwner)
-                val pid = activeProfileId
+                val pid = primaryProfileId
                 if (!isPausable || pid == null || manualOverrideActive) {
                     return
                 }
-                // Re-verify against latest Wi-Fi event & live state inside opMutex so a disconnect
-                // that arrived while waiting for opMutex can never leave the VPN stuck paused.
-                val latestEvent = lastWifiEvent
-                if (latestEvent is WifiSsidMonitor.WifiEvent.Disconnected && freshWifi is WifiSsidMonitor.WifiEvent.Disconnected) {
+                // Fail closed: abort if either live state or latest callback indicates Wi-Fi disconnected.
+                if (freshWifi is WifiSsidMonitor.WifiEvent.Disconnected ||
+                    lastWifiEvent is WifiSsidMonitor.WifiEvent.Disconnected
+                ) {
                     return
                 }
-                val liveMatch = (freshWifi as? WifiSsidMonitor.WifiEvent.Connected)?.let {
+                val effectiveWifi = mergeConnectedWifi(freshWifi, lastWifiEvent)
+                val effectiveMatch = (effectiveWifi as? WifiSsidMonitor.WifiEvent.Connected)?.let {
                     WifiSsidMonitor.matchesTrustedNetwork(it, activeTrustedSsids, activeTrustedSubnets)
-                }
-                val cachedMatch = (latestEvent as? WifiSsidMonitor.WifiEvent.Connected)?.let {
-                    WifiSsidMonitor.matchesTrustedNetwork(it, activeTrustedSsids, activeTrustedSubnets)
-                }
-                val effectiveMatch = liveMatch ?: cachedMatch ?: return
+                } ?: return
 
                 val shouldStopVeil = cur.activeVpnType == VpnType.VEIL_TLS &&
                     cur.status != ConnectionStatus.DISCONNECTED
                 ownerSeq++
                 val token = ownerSeq
                 pausedForLabel = effectiveMatch
-                wasConnectedForOwner = false
-                cancelResumeDebounceLocked()
+                autoSwitchedReason = null
+                runningProfileId = null
+                cancelPendingTransitionLocked()
+                val pName = primaryProfileName ?: cur.activeProfileName ?: "VPN"
                 _state.value = TunnelState(
                     status = ConnectionStatus.PAUSED_ON_TRUSTED_WIFI,
                     activeProfileId = pid,
-                    activeProfileName = cur.activeProfileName,
-                    activeVpnType = cur.activeVpnType,
+                    activeProfileName = pName,
+                    activeVpnType = null,
+                    primaryProfileId = pid,
+                    primaryProfileName = pName,
                     pausedSsid = effectiveMatch
                 )
-                Quad(token, shouldStopVeil, cur.activeProfileName ?: "VPN", effectiveMatch)
+                Quad(token, shouldStopVeil, pName, effectiveMatch)
             }
 
             stopExistingOutsideStateLock(nextOwner, stopVeilTls)
@@ -420,103 +639,386 @@ class VpnManager(
         }
     }
 
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
-
-    private fun resumeFromTrustedWifi(immediate: Boolean) {
-        val job = scope.launch {
-            if (!immediate) {
-                delay(WIFI_RESUME_DEBOUNCE_MS)
-                val nowWifi = WifiSsidMonitor.readCurrentWifiState(context)
-                val stillTrusted = synchronized(stateLock) {
-                    val liveTrusted = (nowWifi as? WifiSsidMonitor.WifiEvent.Connected)?.let {
-                        WifiSsidMonitor.matchesTrustedNetwork(it, activeTrustedSsids, activeTrustedSubnets) != null
-                    } ?: false
-                    val cachedTrusted = (lastWifiEvent as? WifiSsidMonitor.WifiEvent.Connected)?.let {
-                        WifiSsidMonitor.matchesTrustedNetwork(it, activeTrustedSsids, activeTrustedSubnets) != null
-                    } ?: false
-                    liveTrusted || cachedTrusted
+    private suspend fun switchToFallback() {
+        opMutex.withLock {
+            val freshWifi = WifiSsidMonitor.readCurrentWifiState(context)
+            val (primaryId, switchId, switchMatch) = synchronized(stateLock) {
+                val cur = _state.value
+                val isSwitchable = cur.status == ConnectionStatus.CONNECTED ||
+                    cur.status == ConnectionStatus.CONNECTING ||
+                    (cur.status == ConnectionStatus.ERROR && wasConnectedForOwner)
+                val pid = primaryProfileId
+                val sid = activeSwitchProfileId
+                if (!isSwitchable || pid == null || sid == null || sid == pid || runningProfileId == sid) {
+                    return
                 }
-                if (stillTrusted) return@launch
+                if (freshWifi is WifiSsidMonitor.WifiEvent.Disconnected ||
+                    lastWifiEvent is WifiSsidMonitor.WifiEvent.Disconnected
+                ) {
+                    return
+                }
+                val effectiveWifi = mergeConnectedWifi(freshWifi, lastWifiEvent)
+                val connectedWifi = effectiveWifi as? WifiSsidMonitor.WifiEvent.Connected ?: return
+                // Respect higher-priority auto-pause if currently matching trusted Wi-Fi without override
+                if (WifiSsidMonitor.matchesTrustedNetwork(connectedWifi, activeTrustedSsids, activeTrustedSubnets) != null &&
+                    !manualOverrideActive
+                ) {
+                    return
+                }
+                val effectiveMatch = WifiSsidMonitor.matchesTrustedNetwork(
+                    connectedWifi,
+                    activeSwitchSsids,
+                    activeSwitchSubnets
+                ) ?: return
+                Triple(pid, sid, effectiveMatch)
             }
 
-            opMutex.withLock {
-                val nowWifi = if (!immediate) WifiSsidMonitor.readCurrentWifiState(context) else null
-                val pid = synchronized(stateLock) {
-                    if (_state.value.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI) return@withLock
-                    if (!immediate) {
-                        val liveTrusted = (nowWifi as? WifiSsidMonitor.WifiEvent.Connected)?.let {
-                            WifiSsidMonitor.matchesTrustedNetwork(it, activeTrustedSsids, activeTrustedSubnets) != null
-                        } ?: false
-                        val cachedTrusted = (lastWifiEvent as? WifiSsidMonitor.WifiEvent.Connected)?.let {
-                            WifiSsidMonitor.matchesTrustedNetwork(it, activeTrustedSsids, activeTrustedSubnets) != null
-                        } ?: false
-                        if (liveTrusted || cachedTrusted) return@withLock
+            val fallback = profileLookup(switchId)
+            if (fallback == null) {
+                synchronized(stateLock) {
+                    if (primaryProfileId == primaryId && activeSwitchProfileId == switchId) {
+                        activeSwitchProfileId = null
+                        activeSwitchSsids = emptyList()
+                        activeSwitchSubnets = emptyList()
                     }
-                    activeProfileId
-                } ?: return@withLock
-
-                val profile = profileLookup(pid)
-                if (profile == null || VpnService.prepare(context) != null) {
-                    synchronized(stateLock) {
-                        if (_state.value.status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI && activeProfileId == pid) {
-                            ownerSeq++
-                            clearAutoPauseTrackingLocked()
-                            _state.value = TunnelState(status = ConnectionStatus.DISCONNECTED)
-                        }
-                    }
-                    stopWifiMonitorAndService()
-                    return@withLock
                 }
+                return
+            }
 
-                val (newOwner, hasTrustedRules) = synchronized(stateLock) {
-                    if (_state.value.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI || activeProfileId != pid) {
-                        return@withLock
-                    }
+            if (VpnService.prepare(context) != null) {
+                val (nextOwner, stopVeilTls) = synchronized(stateLock) {
+                    if (primaryProfileId != primaryId) return
+                    val cur = _state.value
+                    val shouldStopVeil = cur.activeVpnType == VpnType.VEIL_TLS &&
+                        cur.status != ConnectionStatus.DISCONNECTED &&
+                        cur.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI
                     ownerSeq++
-                    val nextOwner = ownerSeq
-                    activeTrustedSsids = profile.routing.autoDisableSsids
-                    activeTrustedSubnets = profile.routing.autoDisableSubnets
-                    pausedForLabel = null
-                    manualOverrideActive = false
-                    wasConnectedForOwner = false
-                    _state.value = TunnelState(
-                        status = ConnectionStatus.CONNECTING,
-                        activeProfileId = profile.id,
-                        activeProfileName = profile.name,
-                        activeVpnType = profile.type
-                    )
-                    nextOwner to (activeTrustedSsids.isNotEmpty() || activeTrustedSubnets.isNotEmpty())
+                    clearAutoPauseTrackingLocked()
+                    _state.value = TunnelState(status = ConnectionStatus.DISCONNECTED)
+                    ownerSeq to shouldStopVeil
                 }
-
-                // Update monitor notification before launching tunnel when trusted rules remain active
-                // (so any connect failure cleanup runs stopWifiMonitorAndService() last).
-                // When !hasTrustedRules, stop WifiAutoPauseService AFTER launching the tunnel so
-                // Android 12+ foreground-service eligibility remains active during VeilTlsVpnService launch.
-                if (hasTrustedRules) {
-                    startOrUpdateWifiMonitorService(
-                        text = formatArmedNotificationText(
-                            profile.routing.autoDisableSsids,
-                            profile.routing.autoDisableSubnets
-                        ),
-                        isPaused = false
-                    )
-                }
-
-                when (profile.type) {
-                    VpnType.WIREGUARD -> connectWireGuardLocked(profile, newOwner)
-                    VpnType.VEIL_TLS -> connectVeilTlsLocked(profile, newOwner)
-                }
-
-                if (!hasTrustedRules) {
-                    stopWifiMonitorAndService()
-                }
+                stopExistingOutsideStateLock(nextOwner, stopVeilTls)
+                stopWifiMonitorAndService()
+                return
             }
-        }
-        synchronized(stateLock) {
-            resumeDebounceJob?.cancel()
-            resumeDebounceJob = job
+
+            val (newOwner, stopVeilTls) = synchronized(stateLock) {
+                if (primaryProfileId != primaryId || activeSwitchProfileId != switchId) {
+                    return
+                }
+                val cur = _state.value
+                val shouldStopVeil = cur.activeVpnType == VpnType.VEIL_TLS &&
+                    cur.status != ConnectionStatus.DISCONNECTED &&
+                    cur.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI
+                ownerSeq++
+                val nextOwner = ownerSeq
+                runningProfileId = fallback.id
+                autoSwitchedReason = switchMatch
+                pausedForLabel = null
+                cancelPendingTransitionLocked()
+                _state.value = TunnelState(
+                    status = ConnectionStatus.CONNECTING,
+                    activeProfileId = fallback.id,
+                    activeProfileName = fallback.name,
+                    activeVpnType = fallback.type,
+                    primaryProfileId = primaryId,
+                    primaryProfileName = primaryProfileName,
+                    autoSwitchedReason = switchMatch
+                )
+                nextOwner to shouldStopVeil
+            }
+
+            stopExistingOutsideStateLock(newOwner, stopVeilTls)
+            startOrUpdateWifiMonitorService(
+                text = "${fallback.name} active (auto-switched on $switchMatch)",
+                isPaused = false
+            )
+
+            when (fallback.type) {
+                VpnType.WIREGUARD -> connectWireGuardLocked(fallback, newOwner)
+                VpnType.VEIL_TLS -> connectVeilTlsLocked(fallback, newOwner)
+            }
         }
     }
+
+    private fun switchToPrimary(immediate: Boolean) {
+        val kind = WifiAutoPauseLogic.Action.SCHEDULE_SWITCH_TO_PRIMARY
+        var jobRef: Job? = null
+        val jobToStart = synchronized(stateLock) {
+            if (!immediate && pendingTransitionKind == kind && pendingTransitionJob?.isActive == true) {
+                return
+            }
+            cancelPendingTransitionLocked()
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    if (!immediate) {
+                        delay(WIFI_TRANSITION_DEBOUNCE_MS)
+                        val nowWifi = WifiSsidMonitor.readCurrentWifiState(context)
+                        val stillOnSwitchWifi = synchronized(stateLock) {
+                            val switchStillEnabled = activeSwitchProfileId != null &&
+                                activeSwitchProfileId != primaryProfileId &&
+                                activeSwitchProfileId == runningProfileId
+                            if (!switchStillEnabled) {
+                                false
+                            } else {
+                                val effective = mergeConnectedWifi(nowWifi, lastWifiEvent)
+                                (effective as? WifiSsidMonitor.WifiEvent.Connected)?.let {
+                                    WifiSsidMonitor.matchesTrustedNetwork(it, activeSwitchSsids, activeSwitchSubnets) != null
+                                } ?: false
+                            }
+                        }
+                        if (stillOnSwitchWifi) return@launch
+                    }
+
+                    opMutex.withLock {
+                        val nowWifi = if (!immediate) WifiSsidMonitor.readCurrentWifiState(context) else null
+                        val pid = synchronized(stateLock) {
+                            val p = primaryProfileId ?: return@withLock
+                            val cur = _state.value
+                            val onFallback = runningProfileId != null && runningProfileId != p
+                            val switchable = cur.status == ConnectionStatus.CONNECTED ||
+                                cur.status == ConnectionStatus.CONNECTING ||
+                                (cur.status == ConnectionStatus.ERROR && wasConnectedForOwner)
+                            if (!onFallback || !switchable) return@withLock
+                            if (!immediate && nowWifi != null) {
+                                val switchStillEnabled = activeSwitchProfileId != null &&
+                                    activeSwitchProfileId != p &&
+                                    activeSwitchProfileId == runningProfileId
+                                if (switchStillEnabled) {
+                                    val effective = mergeConnectedWifi(nowWifi, lastWifiEvent)
+                                    val stillMatched = (effective as? WifiSsidMonitor.WifiEvent.Connected)?.let {
+                                        WifiSsidMonitor.matchesTrustedNetwork(it, activeSwitchSsids, activeSwitchSubnets) != null
+                                    } ?: false
+                                    if (stillMatched) return@withLock
+                                }
+                            }
+                            p
+                        } ?: return@withLock
+
+                        val primary = profileLookup(pid)
+                        if (primary == null || VpnService.prepare(context) != null) {
+                            val (nextOwner, stopVeilTls) = synchronized(stateLock) {
+                                if (primaryProfileId != pid) return@withLock
+                                val cur = _state.value
+                                val shouldStopVeil = cur.activeVpnType == VpnType.VEIL_TLS &&
+                                    cur.status != ConnectionStatus.DISCONNECTED
+                                ownerSeq++
+                                clearAutoPauseTrackingLocked()
+                                _state.value = TunnelState(status = ConnectionStatus.DISCONNECTED)
+                                ownerSeq to shouldStopVeil
+                            }
+                            stopExistingOutsideStateLock(nextOwner, stopVeilTls)
+                            stopWifiMonitorAndService()
+                            return@withLock
+                        }
+
+                        val sanitizedSwitchId = primary.routing.autoSwitchProfileId?.takeIf { it != primary.id }
+                        val fallbackExists = sanitizedSwitchId != null && profileLookup(sanitizedSwitchId) != null
+
+                        val (newOwner, stopVeilTls, hasRules, hasSwitch) = synchronized(stateLock) {
+                            if (primaryProfileId != pid || runningProfileId == pid) return@withLock
+                            val cur = _state.value
+                            val shouldStopVeil = cur.activeVpnType == VpnType.VEIL_TLS &&
+                                cur.status != ConnectionStatus.DISCONNECTED &&
+                                cur.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI
+                            ownerSeq++
+                            val nextOwner = ownerSeq
+                            primaryProfileName = primary.name
+                            runningProfileId = primary.id
+                            activeTrustedSsids = primary.routing.autoDisableSsids
+                            activeTrustedSubnets = primary.routing.autoDisableSubnets
+                            activeSwitchProfileId = if (fallbackExists) sanitizedSwitchId else null
+                            activeSwitchSsids = if (fallbackExists) primary.routing.autoSwitchSsids else emptyList()
+                            activeSwitchSubnets = if (fallbackExists) primary.routing.autoSwitchSubnets else emptyList()
+                            autoSwitchedReason = null
+                            pausedForLabel = null
+                            _state.value = TunnelState(
+                                status = ConnectionStatus.CONNECTING,
+                                activeProfileId = primary.id,
+                                activeProfileName = primary.name,
+                                activeVpnType = primary.type,
+                                primaryProfileId = primary.id,
+                                primaryProfileName = primary.name
+                            )
+                            val switchActive = activeSwitchProfileId != null &&
+                                (activeSwitchSsids.isNotEmpty() || activeSwitchSubnets.isNotEmpty())
+                            Quad(nextOwner, shouldStopVeil, hasAnyWifiRulesLocked(), switchActive)
+                        }
+
+                        stopExistingOutsideStateLock(newOwner, stopVeilTls)
+
+                        if (hasRules) {
+                            startOrUpdateWifiMonitorService(
+                                text = formatArmedNotificationText(
+                                    primary.routing.autoDisableSsids,
+                                    primary.routing.autoDisableSubnets,
+                                    hasSwitch
+                                ),
+                                isPaused = false
+                            )
+                        }
+
+                        when (primary.type) {
+                            VpnType.WIREGUARD -> connectWireGuardLocked(primary, newOwner)
+                            VpnType.VEIL_TLS -> connectVeilTlsLocked(primary, newOwner)
+                        }
+
+                        if (!hasRules) {
+                            stopWifiMonitorAndService()
+                        }
+                    }
+                } finally {
+                    synchronized(stateLock) {
+                        if (pendingTransitionJob === jobRef) {
+                            pendingTransitionJob = null
+                            pendingTransitionKind = null
+                        }
+                    }
+                }
+            }
+            jobRef = job
+            pendingTransitionJob = job
+            pendingTransitionKind = kind
+            job
+        }
+        jobToStart.start()
+    }
+
+    private fun resumeFromTrustedWifi(immediate: Boolean) {
+        val kind = WifiAutoPauseLogic.Action.SCHEDULE_RESUME
+        var jobRef: Job? = null
+        val jobToStart = synchronized(stateLock) {
+            if (!immediate && pendingTransitionKind == kind && pendingTransitionJob?.isActive == true) {
+                return
+            }
+            cancelPendingTransitionLocked()
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    if (!immediate) {
+                        delay(WIFI_TRANSITION_DEBOUNCE_MS)
+                        val nowWifi = WifiSsidMonitor.readCurrentWifiState(context)
+                        val stillTrusted = synchronized(stateLock) {
+                            val effective = mergeConnectedWifi(nowWifi, lastWifiEvent)
+                            (effective as? WifiSsidMonitor.WifiEvent.Connected)?.let {
+                                WifiSsidMonitor.matchesTrustedNetwork(it, activeTrustedSsids, activeTrustedSubnets) != null
+                            } ?: false
+                        }
+                        if (stillTrusted) return@launch
+                    }
+
+                    opMutex.withLock {
+                        val nowWifi = WifiSsidMonitor.readCurrentWifiState(context)
+                        val pid = synchronized(stateLock) {
+                            if (_state.value.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI) return@withLock
+                            if (!immediate) {
+                                val effective = mergeConnectedWifi(nowWifi, lastWifiEvent)
+                                val stillTrusted = (effective as? WifiSsidMonitor.WifiEvent.Connected)?.let {
+                                    WifiSsidMonitor.matchesTrustedNetwork(it, activeTrustedSsids, activeTrustedSubnets) != null
+                                } ?: false
+                                if (stillTrusted) return@withLock
+                            }
+                            primaryProfileId
+                        } ?: return@withLock
+
+                        val primary = profileLookup(pid)
+                        if (primary == null || VpnService.prepare(context) != null) {
+                            synchronized(stateLock) {
+                                if (_state.value.status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI && primaryProfileId == pid) {
+                                    ownerSeq++
+                                    clearAutoPauseTrackingLocked()
+                                    _state.value = TunnelState(status = ConnectionStatus.DISCONNECTED)
+                                }
+                            }
+                            stopWifiMonitorAndService()
+                            return@withLock
+                        }
+
+                        val sanitizedSwitchId = primary.routing.autoSwitchProfileId?.takeIf { it != primary.id }
+                        val fallback = sanitizedSwitchId?.let { profileLookup(it) }
+                        val hasSwitch = fallback != null &&
+                            (primary.routing.autoSwitchSsids.isNotEmpty() || primary.routing.autoSwitchSubnets.isNotEmpty())
+
+                        val plan = synchronized(stateLock) {
+                            if (_state.value.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI || primaryProfileId != pid) {
+                                return@withLock
+                            }
+                            val effectiveWifi = mergeConnectedWifi(nowWifi, lastWifiEvent)
+                            val switchMatch = if (hasSwitch && effectiveWifi is WifiSsidMonitor.WifiEvent.Connected) {
+                                WifiSsidMonitor.matchesTrustedNetwork(
+                                    effectiveWifi,
+                                    primary.routing.autoSwitchSsids,
+                                    primary.routing.autoSwitchSubnets
+                                )
+                            } else {
+                                null
+                            }
+                            val target = if (switchMatch != null && fallback != null) fallback else primary
+                            val reason = if (target.id != primary.id) switchMatch else null
+
+                            ownerSeq++
+                            val nextOwner = ownerSeq
+                            primaryProfileName = primary.name
+                            runningProfileId = target.id
+                            activeTrustedSsids = primary.routing.autoDisableSsids
+                            activeTrustedSubnets = primary.routing.autoDisableSubnets
+                            activeSwitchProfileId = if (fallback != null) fallback.id else null
+                            activeSwitchSsids = if (fallback != null) primary.routing.autoSwitchSsids else emptyList()
+                            activeSwitchSubnets = if (fallback != null) primary.routing.autoSwitchSubnets else emptyList()
+                            pausedForLabel = null
+                            autoSwitchedReason = reason
+                            manualOverrideActive = false
+                            _state.value = TunnelState(
+                                status = ConnectionStatus.CONNECTING,
+                                activeProfileId = target.id,
+                                activeProfileName = target.name,
+                                activeVpnType = target.type,
+                                primaryProfileId = primary.id,
+                                primaryProfileName = primary.name,
+                                autoSwitchedReason = reason
+                            )
+                            ConnectPlan(nextOwner, false, hasAnyWifiRulesLocked(), target, reason)
+                        }
+
+                        if (plan.hasWifiRules) {
+                            val monitorText = if (plan.switchReason != null) {
+                                "${plan.targetProfile.name} active (auto-switched on ${plan.switchReason})"
+                            } else {
+                                formatArmedNotificationText(
+                                    primary.routing.autoDisableSsids,
+                                    primary.routing.autoDisableSubnets,
+                                    hasSwitch
+                                )
+                            }
+                            startOrUpdateWifiMonitorService(text = monitorText, isPaused = false)
+                        }
+
+                        when (plan.targetProfile.type) {
+                            VpnType.WIREGUARD -> connectWireGuardLocked(plan.targetProfile, plan.ownerToken)
+                            VpnType.VEIL_TLS -> connectVeilTlsLocked(plan.targetProfile, plan.ownerToken)
+                        }
+
+                        if (!plan.hasWifiRules) {
+                            stopWifiMonitorAndService()
+                        }
+                    }
+                } finally {
+                    synchronized(stateLock) {
+                        if (pendingTransitionJob === jobRef) {
+                            pendingTransitionJob = null
+                            pendingTransitionKind = null
+                        }
+                    }
+                }
+            }
+            jobRef = job
+            pendingTransitionJob = job
+            pendingTransitionKind = kind
+            job
+        }
+        jobToStart.start()
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     private fun connectWireGuardLocked(profile: VpnProfile, ownerToken: Long) {
         try {
@@ -554,6 +1056,9 @@ class VpnManager(
                         activeProfileId = profile.id,
                         activeProfileName = profile.name,
                         activeVpnType = VpnType.WIREGUARD,
+                        primaryProfileId = primaryProfileId,
+                        primaryProfileName = primaryProfileName,
+                        autoSwitchedReason = autoSwitchedReason,
                         assignedIp = result.assignedIp,
                         activeDnsSummary = result.dnsSummary,
                         stats = TrafficStats(),
@@ -587,8 +1092,7 @@ class VpnManager(
             synchronized(stateLock) {
                 if (ownerSeq == ownerToken) {
                     ownerSeq++
-                    val hasRules = activeTrustedSsids.isNotEmpty() || activeTrustedSubnets.isNotEmpty()
-                    val keepArmed = wasConnectedForOwner && hasRules
+                    val keepArmed = wasConnectedForOwner && hasAnyWifiRulesLocked()
                     val cur = _state.value
                     if (!keepArmed) {
                         clearAutoPauseTrackingLocked()
@@ -599,6 +1103,9 @@ class VpnManager(
                         activeProfileId = if (keepArmed) cur.activeProfileId else null,
                         activeProfileName = if (keepArmed) cur.activeProfileName else null,
                         activeVpnType = if (keepArmed) cur.activeVpnType else null,
+                        primaryProfileId = if (keepArmed) primaryProfileId else null,
+                        primaryProfileName = if (keepArmed) primaryProfileName else null,
+                        autoSwitchedReason = if (keepArmed) autoSwitchedReason else null,
                         errorMessage = e.message ?: "WireGuard failed to connect"
                     )
                 }
@@ -623,12 +1130,22 @@ class VpnManager(
             synchronized(stateLock) {
                 if (ownerSeq == ownerToken) {
                     ownerSeq++
-                    clearAutoPauseTrackingLocked()
+                    val keepArmed = wasConnectedForOwner && hasAnyWifiRulesLocked()
+                    val cur = _state.value
+                    if (!keepArmed) {
+                        clearAutoPauseTrackingLocked()
+                        shouldStopMonitor = true
+                    }
                     _state.value = TunnelState(
                         status = ConnectionStatus.ERROR,
+                        activeProfileId = if (keepArmed) cur.activeProfileId else null,
+                        activeProfileName = if (keepArmed) cur.activeProfileName else null,
+                        activeVpnType = if (keepArmed) cur.activeVpnType else null,
+                        primaryProfileId = if (keepArmed) primaryProfileId else null,
+                        primaryProfileName = if (keepArmed) primaryProfileName else null,
+                        autoSwitchedReason = if (keepArmed) autoSwitchedReason else null,
                         errorMessage = e.message ?: "Failed to start VeilTLS service"
                     )
-                    shouldStopMonitor = true
                 }
             }
             if (shouldStopMonitor) {
@@ -651,16 +1168,55 @@ class VpnManager(
         }
     }
 
-    private fun cancelResumeDebounceLocked() {
-        resumeDebounceJob?.cancel()
-        resumeDebounceJob = null
+    /**
+     * Merges a cached SSID onto a live Connected event whose SSID is temporarily redacted ONLY when
+     * the cached event is compatible with the current Wi-Fi IPv4 interface (same IP or pending DHCP).
+     */
+    private fun mergeConnectedWifi(
+        current: WifiSsidMonitor.WifiEvent,
+        cached: WifiSsidMonitor.WifiEvent
+    ): WifiSsidMonitor.WifiEvent {
+        if (current is WifiSsidMonitor.WifiEvent.Connected &&
+            current.ssid == null &&
+            cached is WifiSsidMonitor.WifiEvent.Connected &&
+            cached.ssid != null
+        ) {
+            val sameNetwork = current.localIpv4Addresses.isEmpty() ||
+                cached.localIpv4Addresses.isEmpty() ||
+                current.localIpv4Addresses.any { it in cached.localIpv4Addresses }
+            if (sameNetwork) {
+                return current.copy(ssid = cached.ssid)
+            }
+        }
+        return current
+    }
+
+    private fun hasAnyWifiRulesLocked(): Boolean {
+        val hasPause = activeTrustedSsids.isNotEmpty() || activeTrustedSubnets.isNotEmpty()
+        val hasSwitch = activeSwitchProfileId != null &&
+            activeSwitchProfileId != primaryProfileId &&
+            (activeSwitchSsids.isNotEmpty() || activeSwitchSubnets.isNotEmpty())
+        return primaryProfileId != null && (hasPause || hasSwitch)
+    }
+
+    private fun cancelPendingTransitionLocked() {
+        pendingTransitionJob?.cancel()
+        pendingTransitionJob = null
+        pendingTransitionKind = null
     }
 
     private fun clearAutoPauseTrackingLocked() {
-        activeProfileId = null
+        cancelPendingTransitionLocked()
+        primaryProfileId = null
+        primaryProfileName = null
+        runningProfileId = null
         activeTrustedSsids = emptyList()
         activeTrustedSubnets = emptyList()
+        activeSwitchProfileId = null
+        activeSwitchSsids = emptyList()
+        activeSwitchSubnets = emptyList()
         pausedForLabel = null
+        autoSwitchedReason = null
         manualOverrideActive = false
         wasConnectedForOwner = false
         lastWifiEvent = WifiSsidMonitor.WifiEvent.Disconnected
@@ -690,7 +1246,7 @@ class VpnManager(
     }
 
     internal fun shouldKeepWifiMonitorRunning(): Boolean = synchronized(stateLock) {
-        activeProfileId != null && (activeTrustedSsids.isNotEmpty() || activeTrustedSubnets.isNotEmpty())
+        hasAnyWifiRulesLocked()
     }
 
     internal fun ensureWifiMonitorStarted() {
@@ -713,7 +1269,18 @@ class VpnManager(
             val effectiveState = when (newState.status) {
                 ConnectionStatus.CONNECTED -> {
                     wasConnectedForOwner = true
-                    newState
+                    newState.copy(
+                        primaryProfileId = primaryProfileId,
+                        primaryProfileName = primaryProfileName,
+                        autoSwitchedReason = autoSwitchedReason
+                    )
+                }
+                ConnectionStatus.CONNECTING -> {
+                    newState.copy(
+                        primaryProfileId = primaryProfileId,
+                        primaryProfileName = primaryProfileName,
+                        autoSwitchedReason = autoSwitchedReason
+                    )
                 }
                 ConnectionStatus.DISCONNECTED -> {
                     clearAutoPauseTrackingLocked()
@@ -721,17 +1288,18 @@ class VpnManager(
                     newState
                 }
                 ConnectionStatus.ERROR -> {
-                    val hasRules = activeTrustedSsids.isNotEmpty() || activeTrustedSubnets.isNotEmpty()
-                    if (!wasConnectedForOwner || !hasRules) {
+                    if (!wasConnectedForOwner || !hasAnyWifiRulesLocked()) {
                         clearAutoPauseTrackingLocked()
                         shouldStopMonitor = true
                         newState
                     } else {
-                        // Preserve active profile metadata while auto-pause monitor remains armed
                         newState.copy(
                             activeProfileId = newState.activeProfileId ?: cur.activeProfileId,
                             activeProfileName = newState.activeProfileName ?: cur.activeProfileName,
-                            activeVpnType = newState.activeVpnType ?: cur.activeVpnType
+                            activeVpnType = newState.activeVpnType ?: cur.activeVpnType,
+                            primaryProfileId = primaryProfileId,
+                            primaryProfileName = primaryProfileName,
+                            autoSwitchedReason = autoSwitchedReason
                         )
                     }
                 }
@@ -754,11 +1322,17 @@ class VpnManager(
                     _state.value = TunnelState(status = ConnectionStatus.DISCONNECTED)
                     shouldStopMonitor = true
                 }
-            } else if (_state.value.activeVpnType == VpnType.VEIL_TLS) {
-                ownerSeq++
-                clearAutoPauseTrackingLocked()
-                _state.value = TunnelState(status = ConnectionStatus.DISCONNECTED)
-                shouldStopMonitor = true
+            } else {
+                val cur = _state.value
+                if (cur.activeVpnType == VpnType.VEIL_TLS &&
+                    cur.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI &&
+                    cur.status != ConnectionStatus.DISCONNECTED
+                ) {
+                    ownerSeq++
+                    clearAutoPauseTrackingLocked()
+                    _state.value = TunnelState(status = ConnectionStatus.DISCONNECTED)
+                    shouldStopMonitor = true
+                }
             }
         }
         if (shouldStopMonitor) {
@@ -777,14 +1351,22 @@ class VpnManager(
     }
 
     companion object {
-        private const val WIFI_RESUME_DEBOUNCE_MS = 1500L
+        private const val WIFI_TRANSITION_DEBOUNCE_MS = 1500L
 
-        private fun formatArmedNotificationText(ssids: List<String>, subnets: List<String>): String {
+        private fun formatArmedNotificationText(
+            pauseSsids: List<String>,
+            pauseSubnets: List<String>,
+            hasSwitchRule: Boolean
+        ): String {
             val parts = buildList {
-                if (ssids.isNotEmpty()) add("SSID: ${ssids.joinToString(", ")}")
-                if (subnets.isNotEmpty()) add("Subnet: ${subnets.joinToString(", ")}")
+                if (pauseSsids.isNotEmpty() || pauseSubnets.isNotEmpty()) {
+                    add("Auto-pause: ${(pauseSsids + pauseSubnets).take(2).joinToString(", ")}")
+                }
+                if (hasSwitchRule) {
+                    add("Auto-switch armed")
+                }
             }
-            return "Auto-pause armed (${parts.joinToString(" • ")})"
+            return parts.joinToString(" • ").ifEmpty { "Wi-Fi rules armed" }
         }
     }
 }

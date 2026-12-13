@@ -23,6 +23,8 @@ import androidx.compose.material.icons.filled.Https
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -73,11 +75,16 @@ fun HomeScreen(
     onScanWireGuardQr: () -> Unit,
     onImportWireGuardConf: (String, String) -> Result<VpnProfile>,
     onEditProfile: (VpnProfile) -> Unit,
-    onDeleteProfile: (VpnProfile) -> Unit
+    onDeleteProfile: (VpnProfile) -> Unit,
+    onSetDefaultProfile: (VpnProfile) -> Unit
 ) {
     var showAddMenu by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<VpnProfile?>(null) }
+    val defaultProfile = remember(profiles) {
+        profiles.firstOrNull { it.isDefault } ?: profiles.firstOrNull()
+    }
+    val profileNamesById = remember(profiles) { profiles.associate { it.id to it.name } }
 
     Scaffold(
         topBar = {
@@ -157,6 +164,8 @@ fun HomeScreen(
             item {
                 StatusCard(
                     state = tunnelState,
+                    defaultProfile = defaultProfile,
+                    onConnectDefault = { defaultProfile?.let(onConnect) },
                     onDisconnect = onDisconnect
                 )
             }
@@ -198,15 +207,22 @@ fun HomeScreen(
                 items(profiles, key = { it.id }) { profile ->
                     val isActive = tunnelState.activeProfileId == profile.id &&
                         (tunnelState.status == ConnectionStatus.CONNECTED || tunnelState.status == ConnectionStatus.CONNECTING)
-                    val isPaused = tunnelState.activeProfileId == profile.id &&
+                    val isAutoSwitchedPrimary = tunnelState.primaryProfileId == profile.id &&
+                        tunnelState.activeProfileId != profile.id &&
+                        (tunnelState.status == ConnectionStatus.CONNECTED || tunnelState.status == ConnectionStatus.CONNECTING)
+                    val isPaused = (tunnelState.primaryProfileId == profile.id || tunnelState.activeProfileId == profile.id) &&
                         tunnelState.status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI
+                    val switchTargetName = profile.routing.autoSwitchProfileId?.let { profileNamesById[it] }
                     ProfileCard(
                         profile = profile,
-                        isActive = isActive,
+                        isActive = isActive || isAutoSwitchedPrimary,
+                        isAutoSwitchedPrimary = isAutoSwitchedPrimary,
                         isPaused = isPaused,
+                        switchTargetName = switchTargetName,
                         onToggle = {
-                            if (isActive) onDisconnect() else onConnect(profile)
+                            if (isActive || isAutoSwitchedPrimary) onDisconnect() else onConnect(profile)
                         },
+                        onSetDefault = { onSetDefaultProfile(profile) },
                         onEdit = { onEditProfile(profile) },
                         onDelete = { deleteCandidate = profile }
                     )
@@ -243,7 +259,12 @@ fun HomeScreen(
 }
 
 @Composable
-private fun StatusCard(state: TunnelState, onDisconnect: () -> Unit) {
+private fun StatusCard(
+    state: TunnelState,
+    defaultProfile: VpnProfile?,
+    onConnectDefault: () -> Unit,
+    onDisconnect: () -> Unit
+) {
     val (statusLabel, accentColor) = when (state.status) {
         ConnectionStatus.CONNECTED -> "Connected" to Color(0xFF22C55E)
         ConnectionStatus.CONNECTING -> "Connecting…" to Color(0xFFF59E0B)
@@ -282,7 +303,13 @@ private fun StatusCard(state: TunnelState, onDisconnect: () -> Unit) {
                         )
                         val subtitle = when (state.status) {
                             ConnectionStatus.PAUSED_ON_TRUSTED_WIFI ->
-                                "${state.activeProfileName ?: "VPN"} paused on ${state.pausedSsid ?: "trusted Wi-Fi"} — will auto-reconnect when disconnected"
+                                "${state.primaryProfileName ?: state.activeProfileName ?: "VPN"} paused on ${state.pausedSsid ?: "trusted Wi-Fi"} — will auto-reconnect when disconnected"
+                            ConnectionStatus.DISCONNECTED ->
+                                if (defaultProfile != null) {
+                                    "Default: ${defaultProfile.name}"
+                                } else {
+                                    "Select a WireGuard or HTTPS/443 profile below"
+                                }
                             else ->
                                 state.activeProfileName ?: "Select a WireGuard or HTTPS/443 profile below"
                         }
@@ -308,12 +335,27 @@ private fun StatusCard(state: TunnelState, onDisconnect: () -> Unit) {
                         Text(
                             when (state.status) {
                                 ConnectionStatus.PAUSED_ON_TRUSTED_WIFI -> "Turn Off"
-                                ConnectionStatus.ERROR -> "Stop"
                                 else -> "Stop"
                             }
                         )
                     }
+                } else if (defaultProfile != null) {
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = onConnectDefault) {
+                        Text("Connect")
+                    }
                 }
+            }
+
+            if (state.autoSwitchedReason != null &&
+                (state.status == ConnectionStatus.CONNECTED || state.status == ConnectionStatus.CONNECTING)
+            ) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Auto-switched from ${state.primaryProfileName ?: "default"} on ${state.autoSwitchedReason}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
 
             if (state.status == ConnectionStatus.CONNECTED) {
@@ -373,8 +415,11 @@ private fun StatusCard(state: TunnelState, onDisconnect: () -> Unit) {
 private fun ProfileCard(
     profile: VpnProfile,
     isActive: Boolean,
+    isAutoSwitchedPrimary: Boolean,
     isPaused: Boolean,
+    switchTargetName: String?,
     onToggle: () -> Unit,
+    onSetDefault: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -418,6 +463,13 @@ private fun ProfileCard(
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onSetDefault) {
+                        Icon(
+                            imageVector = if (profile.isDefault) Icons.Default.Star else Icons.Default.StarBorder,
+                            contentDescription = if (profile.isDefault) "Default profile" else "Set as default",
+                            tint = if (profile.isDefault) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(onClick = onEdit) {
                         Icon(Icons.Default.Edit, contentDescription = "Edit")
                     }
@@ -440,6 +492,12 @@ private fun ProfileCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                if (profile.isDefault) {
+                    AssistChip(onClick = onSetDefault, label = { Text("Default") })
+                }
+                if (isAutoSwitchedPrimary) {
+                    AssistChip(onClick = onEdit, label = { Text("Auto-Switched") })
+                }
                 AssistChip(
                     onClick = onEdit,
                     label = {
@@ -454,6 +512,12 @@ private fun ProfileCard(
                     val preview = trustedRules.take(2).joinToString(", ") +
                         if (trustedRules.size > 2) " +${trustedRules.size - 2}" else ""
                     AssistChip(onClick = onEdit, label = { Text("Auto-Pause: $preview") })
+                }
+                val switchRules = profile.routing.autoSwitchSsids + profile.routing.autoSwitchSubnets
+                if (switchTargetName != null && switchRules.isNotEmpty()) {
+                    val preview = switchRules.take(2).joinToString(", ") +
+                        if (switchRules.size > 2) " +${switchRules.size - 2}" else ""
+                    AssistChip(onClick = onEdit, label = { Text("Switch → $switchTargetName ($preview)") })
                 }
             }
         }

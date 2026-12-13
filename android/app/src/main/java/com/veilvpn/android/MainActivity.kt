@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
                         ProfileEditorScreen(
                             initialProfile = target.profile,
                             initialType = target.profile.type,
+                            availableProfiles = profiles,
                             onSave = { updated ->
                                 viewModel.saveProfile(updated)
                                 viewModel.closeEditor()
@@ -88,6 +89,7 @@ class MainActivity : ComponentActivity() {
                         ProfileEditorScreen(
                             initialProfile = null,
                             initialType = target.type,
+                            availableProfiles = profiles,
                             onSave = { created ->
                                 viewModel.saveProfile(created)
                                 viewModel.closeEditor()
@@ -106,7 +108,8 @@ class MainActivity : ComponentActivity() {
                             onScanWireGuardQr = { viewModel.openQrScanner() },
                             onImportWireGuardConf = { name, conf -> viewModel.importWireGuardConf(name, conf) },
                             onEditProfile = { viewModel.openEditEditor(it) },
-                            onDeleteProfile = { viewModel.deleteProfile(it.id) }
+                            onDeleteProfile = { viewModel.deleteProfile(it.id) },
+                            onSetDefaultProfile = { viewModel.setDefaultProfile(it.id) }
                         )
                     }
                 }

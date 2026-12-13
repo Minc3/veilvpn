@@ -40,7 +40,13 @@ data class RoutingConfig(
     /** Trusted Wi-Fi SSID names on which the VPN automatically pauses and auto-resumes when disconnected. */
     val autoDisableSsids: List<String> = emptyList(),
     /** Trusted local Wi-Fi IPv4 CIDRs/subnets (e.g. 192.168.1.0/24) on which the VPN auto-pauses (no Location permission needed). */
-    val autoDisableSubnets: List<String> = emptyList()
+    val autoDisableSubnets: List<String> = emptyList(),
+    /** Optional fallback profile ID (e.g. HTTPS/443 when primary is WireGuard) to auto-switch to on matching Wi-Fi SSIDs/subnets. */
+    val autoSwitchProfileId: String? = null,
+    /** Wi-Fi SSID names that trigger switching to autoSwitchProfileId. */
+    val autoSwitchSsids: List<String> = emptyList(),
+    /** Local Wi-Fi IPv4 CIDRs/subnets that trigger switching to autoSwitchProfileId (no Location permission needed). */
+    val autoSwitchSubnets: List<String> = emptyList()
 )
 
 @Serializable
@@ -76,6 +82,7 @@ data class VpnProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val type: VpnType,
+    val isDefault: Boolean = false,
     val wireGuard: WireGuardConfig? = null,
     val veilTls: VeilTlsConfig? = null,
     val routing: RoutingConfig = RoutingConfig()
@@ -99,6 +106,9 @@ data class TunnelState(
     val activeProfileId: String? = null,
     val activeProfileName: String? = null,
     val activeVpnType: VpnType? = null,
+    val primaryProfileId: String? = null,
+    val primaryProfileName: String? = null,
+    val autoSwitchedReason: String? = null,
     val assignedIp: String? = null,
     val activeDnsSummary: String? = null,
     val pausedSsid: String? = null,

@@ -51,15 +51,23 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveProfile(profile: VpnProfile) {
         viewModelScope.launch(Dispatchers.IO) {
-            app.repository.upsert(profile)
-            app.vpnManager.onProfileUpdated(profile)
+            if (app.repository.upsert(profile).isSuccess) {
+                app.vpnManager.onProfileUpdated(profile)
+            }
+        }
+    }
+
+    fun setDefaultProfile(profileId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.repository.setDefault(profileId)
         }
     }
 
     fun deleteProfile(profileId: String) {
-        app.vpnManager.onProfileDeleted(profileId)
         viewModelScope.launch(Dispatchers.IO) {
-            app.repository.delete(profileId)
+            if (app.repository.delete(profileId).isSuccess) {
+                app.vpnManager.onProfileDeleted(profileId)
+            }
         }
     }
 

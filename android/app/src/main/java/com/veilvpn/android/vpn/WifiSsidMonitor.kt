@@ -23,7 +23,7 @@ import java.net.Inet4Address
  */
 class WifiSsidMonitor(
     private val context: Context,
-    private val onWifiEvent: (WifiEvent) -> Unit
+    private val onWifiEvent: (WifiEvent, Long) -> Unit
 ) {
     sealed interface WifiEvent {
         data class Connected(
@@ -45,13 +45,16 @@ class WifiSsidMonitor(
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var started = false
     private var sessionSeq = 0L
+    private var eventSeq = 0L
+    private var lastEmittedEvent: WifiEvent? = null
 
     fun start() {
-        var didStart = false
+        var startedSeq = 0L
         synchronized(lock) {
             if (started) return
             sessionSeq++
             val mySeq = sessionSeq
+            lastEmittedEvent = null
             val cb = createCallback(mySeq)
             val request = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -62,11 +65,19 @@ class WifiSsidMonitor(
             if (registered) {
                 callback = cb
                 started = true
-                didStart = true
+                startedSeq = mySeq
             }
         }
-        if (didStart) {
-            onWifiEvent(readCurrentWifiState(context))
+        if (startedSeq != 0L) {
+            val initial = readCurrentWifiState(context)
+            val emitSeq = synchronized(lock) {
+                if (!started || sessionSeq != startedSeq || lastEmittedEvent != null || activeWifiNetworks.isNotEmpty()) {
+                    return
+                }
+                lastEmittedEvent = initial
+                ++eventSeq
+            }
+            onWifiEvent(initial, emitSeq)
         }
     }
 
@@ -79,6 +90,7 @@ class WifiSsidMonitor(
             toUnregister = callback
             callback = null
             activeWifiNetworks.clear()
+            lastEmittedEvent = null
         }
         if (toUnregister != null) {
             runCatching { connectivityManager.unregisterNetworkCallback(toUnregister) }
@@ -92,12 +104,12 @@ class WifiSsidMonitor(
                 val lp = runCatching { connectivityManager.getLinkProperties(network) }.getOrNull()
                 val ssid = extractSsid(context, caps)
                 val ipv4s = extractIpv4s(lp)
-                val event = synchronized(lock) {
+                val (event, seq) = synchronized(lock) {
                     if (!started || sessionSeq != mySeq) return
                     activeWifiNetworks[network] = NetworkSnapshot(ssid = ssid, ipv4s = ipv4s)
-                    computeAggregateEventLocked()
+                    emitIfChangedLocked() ?: return
                 }
-                onWifiEvent(event)
+                onWifiEvent(event, seq)
             }
 
             fun handleCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -105,39 +117,39 @@ class WifiSsidMonitor(
                 val ssid = extractSsid(context, caps)
                 val lp = runCatching { connectivityManager.getLinkProperties(network) }.getOrNull()
                 val ipv4s = extractIpv4s(lp)
-                val event = synchronized(lock) {
+                val (event, seq) = synchronized(lock) {
                     if (!started || sessionSeq != mySeq) return
                     val prev = activeWifiNetworks[network]
                     activeWifiNetworks[network] = NetworkSnapshot(
                         ssid = ssid ?: prev?.ssid,
                         ipv4s = if (ipv4s.isNotEmpty()) ipv4s else prev?.ipv4s.orEmpty()
                     )
-                    computeAggregateEventLocked()
+                    emitIfChangedLocked() ?: return
                 }
-                onWifiEvent(event)
+                onWifiEvent(event, seq)
             }
 
             fun handleLinkPropertiesChanged(network: Network, lp: LinkProperties) {
                 val ipv4s = extractIpv4s(lp)
-                val event = synchronized(lock) {
+                val (event, seq) = synchronized(lock) {
                     if (!started || sessionSeq != mySeq) return
                     val prev = activeWifiNetworks[network]
                     activeWifiNetworks[network] = NetworkSnapshot(
                         ssid = prev?.ssid,
                         ipv4s = ipv4s
                     )
-                    computeAggregateEventLocked()
+                    emitIfChangedLocked() ?: return
                 }
-                onWifiEvent(event)
+                onWifiEvent(event, seq)
             }
 
             fun handleLost(network: Network) {
-                val event = synchronized(lock) {
+                val (event, seq) = synchronized(lock) {
                     if (!started || sessionSeq != mySeq) return
                     activeWifiNetworks.remove(network)
-                    computeAggregateEventLocked()
+                    emitIfChangedLocked() ?: return
                 }
-                onWifiEvent(event)
+                onWifiEvent(event, seq)
             }
         }
 
@@ -160,6 +172,13 @@ class WifiSsidMonitor(
                 override fun onLost(network: Network) = handler.handleLost(network)
             }
         }
+    }
+
+    private fun emitIfChangedLocked(): Pair<WifiEvent, Long>? {
+        val next = computeAggregateEventLocked()
+        if (next == lastEmittedEvent) return null
+        lastEmittedEvent = next
+        return next to (++eventSeq)
     }
 
     private fun computeAggregateEventLocked(): WifiEvent {

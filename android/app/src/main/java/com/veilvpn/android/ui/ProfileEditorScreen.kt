@@ -80,6 +80,7 @@ import java.util.Base64
 fun ProfileEditorScreen(
     initialProfile: VpnProfile?,
     initialType: VpnType,
+    availableProfiles: List<VpnProfile> = emptyList(),
     onSave: (VpnProfile) -> Unit,
     onCancel: () -> Unit
 ) {
@@ -89,6 +90,7 @@ fun ProfileEditorScreen(
     BackHandler(onBack = onCancel)
 
     var name by remember { mutableStateOf(initialProfile?.name ?: if (type == VpnType.VEIL_TLS) "HTTPS/443 VPN" else "WireGuard VPN") }
+    var isDefault by remember { mutableStateOf(initialProfile?.isDefault ?: availableProfiles.isEmpty()) }
 
     // WireGuard state
     val initWg = initialProfile?.wireGuard ?: WireGuardConfig()
@@ -125,6 +127,18 @@ fun ProfileEditorScreen(
     var customDnsText by remember { mutableStateOf(initRouting.customDnsServers.joinToString(", ")) }
     var autoDisableSsidsText by remember { mutableStateOf(initRouting.autoDisableSsids.joinToString(", ")) }
     var autoDisableSubnetsText by remember { mutableStateOf(initRouting.autoDisableSubnets.joinToString(", ")) }
+    val switchCandidates = remember(availableProfiles, initialProfile?.id, type) {
+        availableProfiles
+            .filter { it.id != initialProfile?.id }
+            .sortedBy { if (it.type != type) 0 else 1 }
+    }
+    var autoSwitchProfileId by remember {
+        mutableStateOf(
+            initRouting.autoSwitchProfileId?.takeIf { id -> switchCandidates.any { it.id == id } }
+        )
+    }
+    var autoSwitchSsidsText by remember { mutableStateOf(initRouting.autoSwitchSsids.joinToString(", ")) }
+    var autoSwitchSubnetsText by remember { mutableStateOf(initRouting.autoSwitchSubnets.joinToString(", ")) }
 
     var hasFineLocation by remember { mutableStateOf(WifiSsidMonitor.hasForegroundLocationPermission(context)) }
     var hasBgLocation by remember { mutableStateOf(WifiSsidMonitor.hasBackgroundLocationPermission(context)) }
@@ -202,6 +216,11 @@ fun ProfileEditorScreen(
                 label = { Text("Profile Name") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
+            )
+            FilterChip(
+                selected = isDefault,
+                onClick = { isDefault = !isDefault },
+                label = { Text(if (isDefault) "Default Profile (Primary)" else "Set as Default Profile") }
             )
 
             if (type == VpnType.VEIL_TLS) {
@@ -585,7 +604,86 @@ fun ProfileEditorScreen(
                 )
             }
 
-            val wantsSsidMatching = autoDisableSsidsText.isNotBlank()
+            HorizontalDivider()
+            SectionHeader("Auto-Switch Tunnel on Wi-Fi (SSID / Subnet)")
+            Text(
+                text = "Use this profile by default, and automatically switch to another tunnel (e.g. HTTPS/443 when WireGuard UDP is blocked) on matching Wi-Fi networks or subnets. Switches back automatically when you leave.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (switchCandidates.isEmpty()) {
+                Text(
+                    text = "Create a second profile (e.g. HTTPS/443 or WireGuard) first to enable conditional tunnel auto-switching.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = autoSwitchProfileId == null,
+                        onClick = { autoSwitchProfileId = null },
+                        label = { Text("Off") }
+                    )
+                    for (candidate in switchCandidates) {
+                        val badge = if (candidate.type == VpnType.VEIL_TLS) "HTTPS" else "WG"
+                        FilterChip(
+                            selected = autoSwitchProfileId == candidate.id,
+                            onClick = { autoSwitchProfileId = candidate.id },
+                            label = { Text("${candidate.name} ($badge)") }
+                        )
+                    }
+                }
+                if (autoSwitchProfileId != null) {
+                    OutlinedTextField(
+                        value = autoSwitchSubnetsText,
+                        onValueChange = { autoSwitchSubnetsText = it },
+                        label = { Text("Auto-Switch Wi-Fi Subnets (CIDR, no Location permission needed)") },
+                        supportingText = { Text("Example: 172.16.0.0/16, 10.20.0.0/16 — switches tunnel when Wi-Fi IP matches") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (currentWifiSubnets.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (subnet in currentWifiSubnets) {
+                                AssistChip(
+                                    onClick = {
+                                        val existing = autoSwitchSubnetsText.split(",", "\n")
+                                            .map { it.trim() }
+                                            .filter { it.isNotEmpty() }
+                                        if (subnet !in existing) {
+                                            autoSwitchSubnetsText = (existing + subnet).joinToString(", ")
+                                        }
+                                    },
+                                    label = { Text("+ Add current subnet ($subnet)") }
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = autoSwitchSsidsText,
+                        onValueChange = { autoSwitchSsidsText = it },
+                        label = { Text("Auto-Switch Wi-Fi SSID Names (comma-separated)") },
+                        supportingText = { Text("Example: CorpWiFi, HotelGuest (requires Android Location permission)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (currentWifiSsid != null) {
+                        val detected = currentWifiSsid!!
+                        AssistChip(
+                            onClick = {
+                                val existing = autoSwitchSsidsText.split(",", "\n")
+                                    .map { it.trim() }
+                                    .filter { it.isNotEmpty() }
+                                if (detected !in existing) {
+                                    autoSwitchSsidsText = (existing + detected).joinToString(", ")
+                                }
+                            },
+                            label = { Text("+ Add current Wi-Fi (\"$detected\")") }
+                        )
+                    }
+                }
+            }
+
+            val wantsSsidMatching = autoDisableSsidsText.isNotBlank() ||
+                (autoSwitchProfileId != null && autoSwitchSsidsText.isNotBlank())
             if (!hasFineLocation) {
                 if (wantsSsidMatching) {
                     Card(
@@ -659,6 +757,7 @@ fun ProfileEditorScreen(
                         existingId = initialProfile?.id,
                         name = name,
                         type = type,
+                        isDefault = isDefault,
                         wgPrivKey = wgPrivKey,
                         wgAddresses = wgAddresses,
                         wgDns = wgDns,
@@ -685,7 +784,10 @@ fun ProfileEditorScreen(
                         dnsMode = dnsMode,
                         customDnsText = customDnsText,
                         autoDisableSsidsText = autoDisableSsidsText,
-                        autoDisableSubnetsText = autoDisableSubnetsText
+                        autoDisableSubnetsText = autoDisableSubnetsText,
+                        autoSwitchProfileId = autoSwitchProfileId,
+                        autoSwitchSsidsText = autoSwitchSsidsText,
+                        autoSwitchSubnetsText = autoSwitchSubnetsText
                     )
                     if (result.isSuccess) {
                         onSave(result.getOrThrow())
@@ -770,6 +872,7 @@ private fun validateAndBuild(
     existingId: String?,
     name: String,
     type: VpnType,
+    isDefault: Boolean,
     wgPrivKey: String,
     wgAddresses: String,
     wgDns: String,
@@ -796,7 +899,10 @@ private fun validateAndBuild(
     dnsMode: DnsRoutingMode,
     customDnsText: String,
     autoDisableSsidsText: String,
-    autoDisableSubnetsText: String
+    autoDisableSubnetsText: String,
+    autoSwitchProfileId: String?,
+    autoSwitchSsidsText: String,
+    autoSwitchSubnetsText: String
 ): Result<VpnProfile> = runCatching {
     require(name.trim().isNotEmpty()) { "Profile name is required" }
     val cleanName = ProfileRepository.sanitizeDisplayName(name)
@@ -830,6 +936,28 @@ private fun validateAndBuild(
         "Too many trusted Wi-Fi subnets (max ${WifiSsidMonitor.MAX_TRUSTED_SUBNETS})"
     }
 
+    val sanitizedSwitchId = autoSwitchProfileId?.takeIf { it.isNotBlank() && it != existingId }
+    val parsedAutoSwitchSsids = if (sanitizedSwitchId != null) {
+        WifiSsidMonitor.parseSsidListStrict(autoSwitchSsidsText)
+    } else {
+        emptyList()
+    }
+    val parsedAutoSwitchSubnets = if (sanitizedSwitchId != null) {
+        CidrCalculator.parseListStrict(listOf(autoSwitchSubnetsText))
+            .map { it.toString() }
+            .distinct()
+    } else {
+        emptyList()
+    }
+    require(parsedAutoSwitchSubnets.size <= WifiSsidMonitor.MAX_TRUSTED_SUBNETS) {
+        "Too many auto-switch Wi-Fi subnets (max ${WifiSsidMonitor.MAX_TRUSTED_SUBNETS})"
+    }
+    if (sanitizedSwitchId != null) {
+        require(parsedAutoSwitchSsids.isNotEmpty() || parsedAutoSwitchSubnets.isNotEmpty()) {
+            "Specify at least one Wi-Fi SSID or subnet for Auto-Switch, or turn Auto-Switch Off"
+        }
+    }
+
     val routing = RoutingConfig(
         appRoutingMode = appMode,
         selectedPackages = selectedPackages,
@@ -838,7 +966,10 @@ private fun validateAndBuild(
         dnsRoutingMode = dnsMode,
         customDnsServers = customDns.ifEmpty { listOf("1.1.1.1", "9.9.9.9") },
         autoDisableSsids = parsedAutoDisableSsids,
-        autoDisableSubnets = parsedAutoDisableSubnets
+        autoDisableSubnets = parsedAutoDisableSubnets,
+        autoSwitchProfileId = sanitizedSwitchId,
+        autoSwitchSsids = parsedAutoSwitchSsids,
+        autoSwitchSubnets = parsedAutoSwitchSubnets
     )
 
     val headerNameRegex = Regex("^[A-Za-z0-9_-]{1,64}$")
@@ -886,6 +1017,7 @@ private fun validateAndBuild(
         val base = VpnProfile(
             name = cleanName,
             type = VpnType.VEIL_TLS,
+            isDefault = isDefault,
             veilTls = VeilTlsConfig(
                 serverHost = host,
                 serverPort = port,
@@ -939,6 +1071,7 @@ private fun validateAndBuild(
         val base = VpnProfile(
             name = cleanName,
             type = VpnType.WIREGUARD,
+            isDefault = isDefault,
             wireGuard = WireGuardConfig(
                 privateKey = wgPrivKey.trim(),
                 addresses = wgAddresses.trim(),

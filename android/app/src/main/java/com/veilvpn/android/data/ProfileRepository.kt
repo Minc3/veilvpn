@@ -74,12 +74,26 @@ class ProfileRepository(context: Context) {
             }
             loadFailed = false
         }
-        val list = _profiles.value.toMutableList()
-        val idx = list.indexOfFirst { it.id == profile.id }
-        if (idx >= 0) {
-            list[idx] = profile
+        val sanitizedSwitchId = profile.routing.autoSwitchProfileId?.takeIf { targetId ->
+            targetId != profile.id && _profiles.value.any { it.id == targetId }
+        }
+        val sanitized = if (sanitizedSwitchId != profile.routing.autoSwitchProfileId) {
+            profile.copy(routing = profile.routing.copy(autoSwitchProfileId = sanitizedSwitchId))
         } else {
-            list.add(profile)
+            profile
+        }
+        val list = _profiles.value.map { existing ->
+            if (sanitized.isDefault && existing.id != sanitized.id && existing.isDefault) {
+                existing.copy(isDefault = false)
+            } else {
+                existing
+            }
+        }.toMutableList()
+        val idx = list.indexOfFirst { it.id == sanitized.id }
+        if (idx >= 0) {
+            list[idx] = sanitized
+        } else {
+            list.add(sanitized)
         }
         saveToDisk(list)
         _profiles.value = list
@@ -89,8 +103,27 @@ class ProfileRepository(context: Context) {
     }
 
     @Synchronized
+    fun setDefault(profileId: String): Result<Unit> = runCatching {
+        if (_profiles.value.none { it.id == profileId }) return@runCatching
+        val list = _profiles.value.map { it.copy(isDefault = (it.id == profileId)) }
+        saveToDisk(list)
+        _profiles.value = list
+        _storageError.value = null
+    }.onFailure { err ->
+        _storageError.value = "Failed to update default profile: ${err.message}"
+    }
+
+    @Synchronized
     fun delete(profileId: String): Result<Unit> = runCatching {
-        val list = _profiles.value.filterNot { it.id == profileId }
+        val list = _profiles.value
+            .filterNot { it.id == profileId }
+            .map { p ->
+                if (p.routing.autoSwitchProfileId == profileId) {
+                    p.copy(routing = p.routing.copy(autoSwitchProfileId = null))
+                } else {
+                    p
+                }
+            }
         saveToDisk(list)
         _profiles.value = list
         _storageError.value = null

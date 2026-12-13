@@ -255,4 +255,209 @@ class WifiAutoPauseTest {
         )
         assertEquals(WifiAutoPauseLogic.Action.NONE, initialFailure.action)
     }
+
+    @Test
+    fun switchesFromWireGuardToHttpsOnMatchingSsidAndBackOnDisconnect() {
+        val switchToHttps = WifiAutoPauseLogic.evaluate(
+            status = ConnectionStatus.CONNECTED,
+            wasConnectedBeforeError = true,
+            hasActiveProfile = true,
+            trustedSsids = emptyList(),
+            trustedSubnets = emptyList(),
+            pausedLabel = null,
+            manualOverrideActive = false,
+            event = WifiSsidMonitor.WifiEvent.Connected(ssid = "CorpWiFi"),
+            primaryProfileId = "wg-default",
+            runningProfileId = "wg-default",
+            switchProfileId = "https-stealth",
+            switchSsids = listOf("CorpWiFi"),
+            switchSubnets = emptyList(),
+            autoSwitchedReason = null
+        )
+        assertEquals(WifiAutoPauseLogic.Action.SWITCH_TO_FALLBACK, switchToHttps.action)
+        assertEquals("CorpWiFi", switchToHttps.matchedLabel)
+
+        // Duplicate event while already on HTTPS fallback is a no-op
+        val alreadyOnHttps = WifiAutoPauseLogic.evaluate(
+            status = ConnectionStatus.CONNECTED,
+            wasConnectedBeforeError = true,
+            hasActiveProfile = true,
+            trustedSsids = emptyList(),
+            trustedSubnets = emptyList(),
+            pausedLabel = null,
+            manualOverrideActive = false,
+            event = WifiSsidMonitor.WifiEvent.Connected(ssid = "CorpWiFi"),
+            primaryProfileId = "wg-default",
+            runningProfileId = "https-stealth",
+            switchProfileId = "https-stealth",
+            switchSsids = listOf("CorpWiFi"),
+            switchSubnets = emptyList(),
+            autoSwitchedReason = "CorpWiFi"
+        )
+        assertEquals(WifiAutoPauseLogic.Action.NONE, alreadyOnHttps.action)
+
+        // Leaving CorpWiFi switches back to WireGuard primary
+        val switchBackToWg = WifiAutoPauseLogic.evaluate(
+            status = ConnectionStatus.CONNECTED,
+            wasConnectedBeforeError = true,
+            hasActiveProfile = true,
+            trustedSsids = emptyList(),
+            trustedSubnets = emptyList(),
+            pausedLabel = null,
+            manualOverrideActive = false,
+            event = WifiSsidMonitor.WifiEvent.Disconnected,
+            primaryProfileId = "wg-default",
+            runningProfileId = "https-stealth",
+            switchProfileId = "https-stealth",
+            switchSsids = listOf("CorpWiFi"),
+            switchSubnets = emptyList(),
+            autoSwitchedReason = "CorpWiFi"
+        )
+        assertEquals(WifiAutoPauseLogic.Action.SCHEDULE_SWITCH_TO_PRIMARY, switchBackToWg.action)
+    }
+
+    @Test
+    fun switchesTunnelByLocalSubnetWithoutLocationPermission() {
+        val toFallback = WifiAutoPauseLogic.evaluate(
+            status = ConnectionStatus.CONNECTED,
+            wasConnectedBeforeError = true,
+            hasActiveProfile = true,
+            trustedSsids = emptyList(),
+            trustedSubnets = emptyList(),
+            pausedLabel = null,
+            manualOverrideActive = false,
+            event = WifiSsidMonitor.WifiEvent.Connected(ssid = null, localIpv4Addresses = listOf("172.16.4.20")),
+            primaryProfileId = "wg-default",
+            runningProfileId = "wg-default",
+            switchProfileId = "https-stealth",
+            switchSsids = emptyList(),
+            switchSubnets = listOf("172.16.0.0/16"),
+            autoSwitchedReason = null
+        )
+        assertEquals(WifiAutoPauseLogic.Action.SWITCH_TO_FALLBACK, toFallback.action)
+        assertEquals("172.16.0.0/16", toFallback.matchedLabel)
+
+        val backOnOtherSubnet = WifiAutoPauseLogic.evaluate(
+            status = ConnectionStatus.CONNECTED,
+            wasConnectedBeforeError = true,
+            hasActiveProfile = true,
+            trustedSsids = emptyList(),
+            trustedSubnets = emptyList(),
+            pausedLabel = null,
+            manualOverrideActive = false,
+            event = WifiSsidMonitor.WifiEvent.Connected(ssid = null, localIpv4Addresses = listOf("192.168.99.5")),
+            primaryProfileId = "wg-default",
+            runningProfileId = "https-stealth",
+            switchProfileId = "https-stealth",
+            switchSsids = emptyList(),
+            switchSubnets = listOf("172.16.0.0/16"),
+            autoSwitchedReason = "172.16.0.0/16"
+        )
+        assertEquals(WifiAutoPauseLogic.Action.SCHEDULE_SWITCH_TO_PRIMARY, backOnOtherSubnet.action)
+    }
+
+    @Test
+    fun trustedWifiPauseTakesPriorityOverTunnelAutoSwitch() {
+        val decision = WifiAutoPauseLogic.evaluate(
+            status = ConnectionStatus.CONNECTED,
+            wasConnectedBeforeError = true,
+            hasActiveProfile = true,
+            trustedSsids = listOf("lava"),
+            trustedSubnets = emptyList(),
+            pausedLabel = null,
+            manualOverrideActive = false,
+            event = WifiSsidMonitor.WifiEvent.Connected(ssid = "lava", localIpv4Addresses = listOf("172.16.1.10")),
+            primaryProfileId = "wg-default",
+            runningProfileId = "wg-default",
+            switchProfileId = "https-stealth",
+            switchSsids = emptyList(),
+            switchSubnets = listOf("172.16.0.0/16"),
+            autoSwitchedReason = null
+        )
+        assertEquals(WifiAutoPauseLogic.Action.PAUSE_ON_WIFI, decision.action)
+        assertEquals("lava", decision.matchedLabel)
+    }
+
+    @Test
+    fun ignoresSelfReferenceSwitchProfile() {
+        val decision = WifiAutoPauseLogic.evaluate(
+            status = ConnectionStatus.CONNECTED,
+            wasConnectedBeforeError = true,
+            hasActiveProfile = true,
+            trustedSsids = emptyList(),
+            trustedSubnets = emptyList(),
+            pausedLabel = null,
+            manualOverrideActive = false,
+            event = WifiSsidMonitor.WifiEvent.Connected(ssid = "CorpWiFi"),
+            primaryProfileId = "wg-default",
+            runningProfileId = "wg-default",
+            switchProfileId = "wg-default",
+            switchSsids = listOf("CorpWiFi"),
+            switchSubnets = emptyList(),
+            autoSwitchedReason = null
+        )
+        assertEquals(WifiAutoPauseLogic.Action.NONE, decision.action)
+    }
+
+    @Test
+    fun pausesFromFallbackWhenJoiningTrustedWifiAndUpdatesSwitchReason() {
+        // Running HTTPS fallback, then joins trusted home Wi-Fi "lava" -> pauses VPN
+        val pauseFromFallback = WifiAutoPauseLogic.evaluate(
+            status = ConnectionStatus.CONNECTED,
+            wasConnectedBeforeError = true,
+            hasActiveProfile = true,
+            trustedSsids = listOf("lava"),
+            trustedSubnets = emptyList(),
+            pausedLabel = null,
+            manualOverrideActive = false,
+            event = WifiSsidMonitor.WifiEvent.Connected(ssid = "lava"),
+            primaryProfileId = "wg-default",
+            runningProfileId = "https-stealth",
+            switchProfileId = "https-stealth",
+            switchSsids = listOf("CorpWiFi"),
+            switchSubnets = emptyList(),
+            autoSwitchedReason = "CorpWiFi"
+        )
+        assertEquals(WifiAutoPauseLogic.Action.PAUSE_ON_WIFI, pauseFromFallback.action)
+        assertEquals("lava", pauseFromFallback.matchedLabel)
+
+        // Running HTTPS fallback matched by subnet, then SSID resolves to CorpWiFi -> updates switch reason without reconnecting
+        val updateReason = WifiAutoPauseLogic.evaluate(
+            status = ConnectionStatus.CONNECTED,
+            wasConnectedBeforeError = true,
+            hasActiveProfile = true,
+            trustedSsids = emptyList(),
+            trustedSubnets = emptyList(),
+            pausedLabel = null,
+            manualOverrideActive = false,
+            event = WifiSsidMonitor.WifiEvent.Connected(ssid = "CorpWiFi", localIpv4Addresses = listOf("172.16.1.5")),
+            primaryProfileId = "wg-default",
+            runningProfileId = "https-stealth",
+            switchProfileId = "https-stealth",
+            switchSsids = listOf("CorpWiFi"),
+            switchSubnets = listOf("172.16.0.0/16"),
+            autoSwitchedReason = "172.16.0.0/16"
+        )
+        assertEquals(WifiAutoPauseLogic.Action.UPDATE_SWITCH_REASON, updateReason.action)
+        assertEquals("CorpWiFi", updateReason.matchedLabel)
+
+        // Fallback hit handoff ERROR (wasConnectedBeforeError = true), then user leaves CorpWiFi -> switches back to primary
+        val recoverFromFallbackError = WifiAutoPauseLogic.evaluate(
+            status = ConnectionStatus.ERROR,
+            wasConnectedBeforeError = true,
+            hasActiveProfile = true,
+            trustedSsids = emptyList(),
+            trustedSubnets = emptyList(),
+            pausedLabel = null,
+            manualOverrideActive = false,
+            event = WifiSsidMonitor.WifiEvent.Disconnected,
+            primaryProfileId = "wg-default",
+            runningProfileId = "https-stealth",
+            switchProfileId = "https-stealth",
+            switchSsids = listOf("CorpWiFi"),
+            switchSubnets = emptyList(),
+            autoSwitchedReason = "CorpWiFi"
+        )
+        assertEquals(WifiAutoPauseLogic.Action.SCHEDULE_SWITCH_TO_PRIMARY, recoverFromFallbackError.action)
+    }
 }
