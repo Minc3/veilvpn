@@ -11,7 +11,7 @@ ARG TARGETARCH
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} \
     go build -trimpath \
-    -ldflags="-s -w -buildid= -X main.version=1.0.0" \
+    -ldflags="-s -w -buildid= -X main.version=1.2.0" \
     -o /out/veiltls-server ./cmd/veiltls-server
 
 # Stage 2: Minimal runtime image with only iproute2 + nftables (for TUN & NAT setup before privdrop)

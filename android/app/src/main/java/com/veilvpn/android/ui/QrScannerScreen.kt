@@ -163,7 +163,7 @@ fun QrScannerScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Scan WireGuard QR") },
+                title = { Text("Scan VPN QR Code") },
                 navigationIcon = {
                     IconButton(onClick = onCancel) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -194,7 +194,7 @@ fun QrScannerScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "Camera permission is required to scan WireGuard QR codes.",
+                    text = "Camera permission is required to scan WireGuard or VeilTLS (HTTPS/443) QR codes.",
                     style = MaterialTheme.typography.bodyLarge,
                     textAlign = TextAlign.Center
                 )
@@ -285,7 +285,7 @@ fun QrScannerScreen(
                                 require(rawQrText.length <= MAX_QR_PAYLOAD_CHARS) {
                                     "QR payload too large"
                                 }
-                                ProfileRepository.parseWireGuardConf("WireGuard Tunnel", rawQrText)
+                                ProfileRepository.parseQrPayload(rawQrText)
                             }
                             mainExecutor.execute {
                                 if (disposed.get()) return@execute
@@ -295,7 +295,7 @@ fun QrScannerScreen(
                                     }
                                 } else {
                                     val reason = parsed.exceptionOrNull()?.message?.take(120) ?: "invalid format"
-                                    lastError = "Not a valid WireGuard QR ($reason)"
+                                    lastError = "Not a valid WireGuard or VeilTLS QR ($reason)"
                                 }
                             }
                         }
@@ -335,7 +335,7 @@ fun QrScannerScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = lastError ?: "Point camera at a WireGuard QR code",
+                    text = lastError ?: "Point camera at a WireGuard or VeilTLS (HTTPS/443) QR code",
                     color = if (lastError != null) MaterialTheme.colorScheme.error else Color.White,
                     style = MaterialTheme.typography.bodyMedium,
                     textAlign = TextAlign.Center,

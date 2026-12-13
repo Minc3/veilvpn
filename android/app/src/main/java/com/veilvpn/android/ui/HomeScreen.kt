@@ -125,7 +125,7 @@ fun HomeScreen(
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Scan WireGuard QR Code") },
+                        text = { Text("Scan QR Code (WireGuard / HTTPS)") },
                         leadingIcon = { Icon(Icons.Default.QrCodeScanner, contentDescription = null) },
                         onClick = {
                             showAddMenu = false
@@ -451,7 +451,7 @@ private fun EmptyProfilesCard(
             OutlinedButton(onClick = onScanWireGuardQr, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Scan WireGuard QR Code")
+                Text("Scan QR Code (WireGuard / HTTPS)")
             }
         }
     }

@@ -163,3 +163,28 @@ After HTTP `101`, both peers exchange length-prefixed AEAD frames directly over 
 - **Destination filtering**: Packets targeting loopback (`127.0.0.0/8`), link-local (`169.254.0.0/16`), multicast (`224.0.0.0/4`), reserved (`240.0.0.0/4`), or configured blocked egress CIDRs (default RFC1918 private ranges) are dropped before reaching the TUN device.
 - **Peer isolation**: By default, traffic between two VPN clients inside the tunnel subnet is dropped.
 - **Single-session-per-peer replacement**: A newly authenticated session for an existing `C_pub` atomically replaces the previous session (just like WireGuard roaming), cleanly closing the stale socket.
+
+## 6. Client Provisioning URI & QR Code Format (`veiltls://v1/`)
+
+To provision mobile clients quickly without typing Base64 keys, `veiltls-server qr` generates a compact URI encoded as a terminal QR code:
+
+```text
+veiltls://v1/<host>:<port>?pub=<urlenc-base64>&priv=<urlenc-base64>[&psk=<urlenc-base64>][&sni=<host>][&pin=sha256%2F<urlenc-base64>][&path=<urlenc-path>][&th=<header>][&rh=<header>][&pad=<0..64>][&name=<label>]
+```
+
+Query parameter values MUST be `application/x-www-form-urlencoded` (notably `+` encoded as `%2B` in Base64 keys). IPv6 addresses in `<host>` are bracketed and percent-encoded per RFC 3986 (`%5B2001:db8::1%5D:443`), and clients also accept literal `[2001:db8::1]:443`.
+
+| Parameter | Required | Default | Description |
+|-----------|----------|---------|-------------|
+| `<host>:<port>` | Yes | port `443` | Server hostname, IPv4, or bracketed IPv6 and TCP port |
+| `pub` | Yes | — | Server X25519 static public key (32-byte Base64) |
+| `priv` | Yes | — | Client X25519 static private key (32-byte Base64) |
+| `psk` | No | empty | Optional 32-byte Base64 preshared key |
+| `sni` | No | `<host>` | Optional TLS SNI hostname |
+| `pin` | No | empty | Optional TLS SPKI pin (`sha256/<base64>`) |
+| `path` | No | `/api/v1/sync` | Covert HTTPS upgrade path |
+| `th` | No | `X-Veil-Token` | Request token HTTP header name |
+| `rh` | No | `X-Veil-Session` | Response session HTTP header name |
+| `pad` | No | `48` | Max per-frame traffic-analysis padding (`0..64`) |
+| `name` | No | `HTTPS/443 (<host>)` | Suggested profile label in the Android app |
+

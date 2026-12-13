@@ -18,17 +18,19 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Minc3/veilvpn/server/internal/config"
 	"github.com/Minc3/veilvpn/server/internal/crypto"
 	"github.com/Minc3/veilvpn/server/internal/privdrop"
+	"github.com/Minc3/veilvpn/server/internal/qr"
 	"github.com/Minc3/veilvpn/server/internal/server"
 	"github.com/Minc3/veilvpn/server/internal/tun"
 )
 
-var version = "1.0.0"
+var version = "1.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -45,6 +47,8 @@ func main() {
 		runGenPSK()
 	case "fingerprint":
 		runFingerprint(os.Args[2:])
+	case "qr":
+		runPeerQR(os.Args[2:])
 	case "healthcheck":
 		runHealthcheck(os.Args[2:])
 	case "version":
@@ -60,6 +64,7 @@ func usage() {
 
 Usage:
   veiltls-server serve -config /etc/veiltls/config.yaml
+  veiltls-server qr -config /etc/veiltls/config.yaml -host vpn.example.com -name phone [-with-psk] [-pin]
   veiltls-server keygen
   veiltls-server gen-psk
   veiltls-server fingerprint -cert /etc/veiltls/certs/fullchain.pem
@@ -113,6 +118,257 @@ func runFingerprint(args []string) {
 	certHash := sha256.Sum256(cert.Raw)
 	fmt.Printf("SPKI Pin (SHA-256 Base64, use in Android app): sha256/%s\n", base64.StdEncoding.EncodeToString(spkiHash[:]))
 	fmt.Printf("Leaf Cert SHA-256 (Hex):                       %x\n", certHash[:])
+}
+
+func computeSPKIPin(certPath string) (string, error) {
+	data, err := os.ReadFile(certPath)
+	if err != nil {
+		return "", fmt.Errorf("read cert %q: %w", certPath, err)
+	}
+	rest := data
+	for len(rest) > 0 {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return "", fmt.Errorf("parse cert %q: %w", certPath, err)
+		}
+		spkiHash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		return "sha256/" + base64.StdEncoding.EncodeToString(spkiHash[:]), nil
+	}
+	return "", fmt.Errorf("no CERTIFICATE PEM block found in %q", certPath)
+}
+
+func runPeerQR(args []string) {
+	if err := runPeerQRInternal(args); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runPeerQRInternal(args []string) error {
+	// Disable core dumps / ptrace before loading config secrets or generating client keys.
+	_ = privdrop.HardenMemory()
+
+	fs := flag.NewFlagSet("qr", flag.ContinueOnError)
+	configPath := fs.String("config", "", "Optional path to server config.yaml (auto-reads server key, path, headers, cert, and next peer IP)")
+	host := fs.String("host", "", "Public server hostname or IP for the client to connect to (required)")
+	port := fs.Int("port", 443, "Public HTTPS TCP port")
+	sni := fs.String("sni", "", "Optional TLS SNI hostname (defaults to -host)")
+	name := fs.String("name", "android-client", "Peer / profile name")
+	assignedIP := fs.String("ip", "", "Assigned tunnel IPv4 for YAML snippet (auto-picked if -config is provided)")
+	withPSK := fs.Bool("with-psk", false, "Generate a fresh 32-byte preshared key for post-quantum defense-in-depth")
+	includePin := fs.Bool("pin", false, "Embed TLS SPKI pin from config tls.cert_file (or -cert) into QR code")
+	certPath := fs.String("cert", "", "Optional PEM certificate path for -pin when -config is omitted")
+	serverPubStr := fs.String("server-pub", "", "Server X25519 public key (required when -config is omitted)")
+	clientPrivStr := fs.String("client-priv", "", "Existing client X25519 private key (if empty, generates a new keypair)")
+	pskStr := fs.String("psk", "", "Existing Base64 preshared key (optional)")
+	upgradePath := fs.String("path", qr.DefaultUpgradePath, "Covert HTTPS upgrade path (overridden by -config)")
+	tokenHeader := fs.String("token-header", qr.DefaultTokenHeader, "Token header name (overridden by -config)")
+	responseHeader := fs.String("response-header", qr.DefaultResponseHeader, "Response header name (overridden by -config)")
+	maxPadding := fs.Int("max-padding", qr.DefaultMaxPadding, "Max frame padding bytes 0..64 (overridden by -config)")
+	plainUTF8 := fs.Bool("plain", false, "Render QR with plain UTF-8 blocks (no ANSI color escapes)")
+	showURI := fs.Bool("show-uri", false, "Also print the raw veiltls:// URI (contains client private key)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *host == "" {
+		return fmt.Errorf("-host is required (e.g. -host vpn.example.com)")
+	}
+
+	params := qr.ClientProfileParams{
+		Name:           *name,
+		Host:           *host,
+		Port:           *port,
+		SNI:            *sni,
+		UpgradePath:    *upgradePath,
+		TokenHeader:    *tokenHeader,
+		ResponseHeader: *responseHeader,
+		MaxPadding:     *maxPadding,
+	}
+
+	effectiveCertPath := *certPath
+	suggestedIP := strings.TrimSpace(*assignedIP)
+
+	if *configPath != "" {
+		if info, err := os.Stat(*configPath); err == nil && info.Mode().Perm()&0o077 != 0 {
+			fmt.Fprintf(os.Stderr, "warning: config file %q has permissive mode %04o; recommend chmod 600\n", *configPath, info.Mode().Perm())
+		}
+		cfg, err := config.Load(*configPath)
+		if err != nil {
+			return fmt.Errorf("load config: %w", err)
+		}
+		// Immediately wipe long-lived secrets from cfg after extracting non-secret parameters
+		cfg.ServerPriv.Zero()
+		for _, p := range cfg.PeersByPub {
+			p.PSK.Zero()
+		}
+
+		params.ServerPub = cfg.ServerPub
+		params.UpgradePath = cfg.Raw.Protocol.UpgradePath
+		params.TokenHeader = cfg.Raw.Protocol.TokenHeader
+		params.ResponseHeader = cfg.Raw.Protocol.ResponseHeader
+		params.MaxPadding = cfg.Raw.Protocol.MaxPadding
+		if effectiveCertPath == "" {
+			effectiveCertPath = cfg.Raw.TLS.CertFile
+		}
+		if suggestedIP == "" {
+			suggestedIP = pickNextUnusedPeerIP(cfg)
+			if suggestedIP == "" {
+				return fmt.Errorf("no unused host IPs remain in tunnel subnet %s", cfg.ServerPrefix.String())
+			}
+		} else {
+			if err := validateAssignedPeerIP(suggestedIP, cfg); err != nil {
+				return err
+			}
+		}
+	} else {
+		if *serverPubStr == "" {
+			return fmt.Errorf("either -config or -server-pub is required")
+		}
+		sp, err := crypto.ParseKey(*serverPubStr)
+		if err != nil || sp.IsZero() {
+			return fmt.Errorf("invalid -server-pub: %v", err)
+		}
+		params.ServerPub = sp
+		if suggestedIP != "" {
+			if err := validateAssignedPeerIP(suggestedIP, nil); err != nil {
+				return err
+			}
+		} else {
+			suggestedIP = "10.88.0.2"
+		}
+	}
+
+	if *includePin {
+		if effectiveCertPath == "" {
+			return fmt.Errorf("-pin requires -config (with tls.cert_file) or -cert")
+		}
+		pin, err := computeSPKIPin(effectiveCertPath)
+		if err != nil {
+			return fmt.Errorf("compute SPKI pin: %w", err)
+		}
+		params.SPKIPin = pin
+	}
+
+	var clientPub crypto.Key
+	if *clientPrivStr != "" {
+		priv, err := crypto.ParseKey(*clientPrivStr)
+		if err != nil {
+			return fmt.Errorf("invalid -client-priv: %w", err)
+		}
+		pub, err := crypto.PublicKeyFromPrivate(priv)
+		if err != nil {
+			priv.Zero()
+			return fmt.Errorf("derive client public key: %w", err)
+		}
+		params.ClientPriv = priv
+		clientPub = pub
+	} else {
+		priv, pub, err := crypto.GenerateKeyPair()
+		if err != nil {
+			return fmt.Errorf("generate client keypair: %w", err)
+		}
+		params.ClientPriv = priv
+		clientPub = pub
+	}
+	defer params.ClientPriv.Zero()
+
+	if *pskStr != "" {
+		psk, err := crypto.ParseKey(*pskStr)
+		if err != nil || psk.IsZero() {
+			return fmt.Errorf("invalid -psk: %v", err)
+		}
+		params.PSK = psk
+	} else if *withPSK {
+		psk, err := crypto.GeneratePresharedKey()
+		if err != nil {
+			return fmt.Errorf("generate PSK: %w", err)
+		}
+		params.PSK = psk
+	}
+	defer params.PSK.Zero()
+
+	uri, err := qr.BuildURI(params)
+	if err != nil {
+		return fmt.Errorf("build provisioning URI: %w", err)
+	}
+
+	qrArt, err := qr.RenderTerminal(uri, *plainUTF8)
+	if err != nil {
+		return fmt.Errorf("render QR code: %w", err)
+	}
+
+	fmt.Println("=== VeilTLS Peer Provisioning ===")
+	fmt.Println("1) Add this peer under `peers:` in server config.yaml (and restart server):")
+	fmt.Println()
+	fmt.Printf("  - name: %q\n", params.Name)
+	fmt.Printf("    public_key: %q\n", clientPub.String())
+	if !params.PSK.IsZero() {
+		fmt.Printf("    preshared_key: %q\n", params.PSK.String())
+	} else {
+		fmt.Println(`    preshared_key: ""`)
+	}
+	fmt.Printf("    assigned_ip: %q\n", suggestedIP)
+	fmt.Println()
+	fmt.Println("2) Scan this QR code in the VeilVPN Android app (+ -> Scan QR Code):")
+	fmt.Println()
+	fmt.Print(qrArt)
+	fmt.Println()
+	if *showURI {
+		fmt.Printf("URI (SENSITIVE - contains client private key):\n%s\n", uri)
+	}
+	fmt.Println("Tip: Clear your terminal scrollback (`clear && history -c`) after scanning.")
+	return nil
+}
+
+func validateAssignedPeerIP(ipStr string, cfg *config.ParsedConfig) error {
+	ip, err := netip.ParseAddr(ipStr)
+	if err != nil || !ip.Is4() {
+		return fmt.Errorf("invalid -ip %q: must be a valid IPv4 address", ipStr)
+	}
+	if cfg == nil {
+		return nil
+	}
+	netPrefix := cfg.ServerPrefix.Masked()
+	if !netPrefix.Contains(ip) || ip == cfg.ServerPrefix.Addr() || ip == netPrefix.Addr() {
+		return fmt.Errorf("-ip %s must be a host address within %s (and not server IP %s)", ip, cfg.ServerPrefix, cfg.ServerPrefix.Addr())
+	}
+	b := ip.As4()
+	val := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+	hostMask := (uint32(1) << (32 - netPrefix.Bits())) - 1
+	if (val & hostMask) == hostMask {
+		return fmt.Errorf("-ip %s cannot be subnet broadcast address", ip)
+	}
+	if _, dup := cfg.PeersByIP[ip]; dup {
+		return fmt.Errorf("-ip %s is already assigned to an existing peer in config.yaml", ip)
+	}
+	return nil
+}
+
+func pickNextUnusedPeerIP(cfg *config.ParsedConfig) string {
+	netAddr := cfg.ServerPrefix.Masked().Addr()
+	b := netAddr.As4()
+	base := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+	hostCount := uint32(1) << (32 - cfg.ServerPrefix.Bits())
+	for offset := uint32(1); offset+1 < hostCount; offset++ {
+		v := base + offset
+		candidate := netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
+		if candidate == cfg.ServerPrefix.Addr() {
+			continue
+		}
+		if _, used := cfg.PeersByIP[candidate]; !used {
+			return candidate.String()
+		}
+	}
+	return ""
 }
 
 func runHealthcheck(args []string) {

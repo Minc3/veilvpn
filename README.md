@@ -74,6 +74,16 @@ chmod 600 config.yaml
 # 5. Start the hardened HTTPS/443 server
 docker compose up -d
 docker compose logs -f
+
+# 6. Provision a new phone with a terminal QR code (prints YAML peer block + scannable QR!)
+docker compose run --rm veiltls qr \
+  -config /etc/veiltls/config.yaml \
+  -host vpn.example.com \
+  -name "pixel-phone" \
+  -with-psk \
+  -pin
+# Add the printed peer block to config.yaml, restart (`docker compose restart`),
+# and scan the QR code in VeilVPN (+ -> Scan QR Code).
 ```
 
 To print the TLS SPKI pin for the Android app (required for self-signed certs, optional for CA-signed certs):
