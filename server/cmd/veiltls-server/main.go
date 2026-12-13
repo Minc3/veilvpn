@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -28,9 +29,10 @@ import (
 	"github.com/Minc3/veilvpn/server/internal/qr"
 	"github.com/Minc3/veilvpn/server/internal/server"
 	"github.com/Minc3/veilvpn/server/internal/tun"
+	"gopkg.in/yaml.v3"
 )
 
-var version = "1.2.0"
+var version = "1.3.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -74,56 +76,31 @@ Usage:
 }
 
 func runKeygen() {
+	_ = privdrop.HardenMemory()
 	priv, pub, err := crypto.GenerateKeyPair()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	defer priv.Zero()
 	fmt.Printf("Private Key: %s\nPublic Key:  %s\n", priv.String(), pub.String())
 }
 
 func runGenPSK() {
+	_ = privdrop.HardenMemory()
 	psk, err := crypto.GeneratePresharedKey()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	defer psk.Zero()
 	fmt.Printf("Preshared Key: %s\n", psk.String())
 }
 
-func runFingerprint(args []string) {
-	fs := flag.NewFlagSet("fingerprint", flag.ExitOnError)
-	certPath := fs.String("cert", "", "Path to PEM certificate file")
-	_ = fs.Parse(args)
-	if *certPath == "" {
-		fmt.Fprintln(os.Stderr, "error: -cert is required")
-		os.Exit(2)
-	}
-	data, err := os.ReadFile(*certPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error reading cert: %v\n", err)
-		os.Exit(1)
-	}
-	block, _ := pem.Decode(data)
-	if block == nil {
-		fmt.Fprintln(os.Stderr, "error: no PEM block found")
-		os.Exit(1)
-	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error parsing certificate: %v\n", err)
-		os.Exit(1)
-	}
-	spkiHash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-	certHash := sha256.Sum256(cert.Raw)
-	fmt.Printf("SPKI Pin (SHA-256 Base64, use in Android app): sha256/%s\n", base64.StdEncoding.EncodeToString(spkiHash[:]))
-	fmt.Printf("Leaf Cert SHA-256 (Hex):                       %x\n", certHash[:])
-}
-
-func computeSPKIPin(certPath string) (string, error) {
+func loadLeafCert(certPath string) (*x509.Certificate, error) {
 	data, err := os.ReadFile(certPath)
 	if err != nil {
-		return "", fmt.Errorf("read cert %q: %w", certPath, err)
+		return nil, fmt.Errorf("read cert %q: %w", certPath, err)
 	}
 	rest := data
 	for len(rest) > 0 {
@@ -137,16 +114,46 @@ func computeSPKIPin(certPath string) (string, error) {
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return "", fmt.Errorf("parse cert %q: %w", certPath, err)
+			return nil, fmt.Errorf("parse cert %q: %w", certPath, err)
 		}
-		spkiHash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-		return "sha256/" + base64.StdEncoding.EncodeToString(spkiHash[:]), nil
+		return cert, nil
 	}
-	return "", fmt.Errorf("no CERTIFICATE PEM block found in %q", certPath)
+	return nil, fmt.Errorf("no CERTIFICATE PEM block found in %q", certPath)
+}
+
+func runFingerprint(args []string) {
+	fs := flag.NewFlagSet("fingerprint", flag.ExitOnError)
+	certPath := fs.String("cert", "", "Path to PEM certificate file")
+	_ = fs.Parse(args)
+	if *certPath == "" {
+		fmt.Fprintln(os.Stderr, "error: -cert is required")
+		os.Exit(2)
+	}
+	cert, err := loadLeafCert(*certPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	spkiHash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	certHash := sha256.Sum256(cert.Raw)
+	fmt.Printf("SPKI Pin (SHA-256 Base64, use in Android app): sha256/%s\n", base64.StdEncoding.EncodeToString(spkiHash[:]))
+	fmt.Printf("Leaf Cert SHA-256 (Hex):                       %x\n", certHash[:])
+}
+
+func computeSPKIPin(certPath string) (string, error) {
+	cert, err := loadLeafCert(certPath)
+	if err != nil {
+		return "", err
+	}
+	spkiHash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	return "sha256/" + base64.StdEncoding.EncodeToString(spkiHash[:]), nil
 }
 
 func runPeerQR(args []string) {
 	if err := runPeerQRInternal(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -182,9 +189,17 @@ func runPeerQRInternal(args []string) error {
 	if *host == "" {
 		return fmt.Errorf("-host is required (e.g. -host vpn.example.com)")
 	}
+	cleanName, err := qr.SanitizeDisplayName(*name)
+	if err != nil {
+		return fmt.Errorf("invalid -name: %w", err)
+	}
+
+	if *clientPrivStr != "" || *pskStr != "" {
+		fmt.Fprintln(os.Stderr, "warning: passing secret keys via CLI flags exposes them to process listings and shell history; omit -client-priv/-psk to auto-generate securely")
+	}
 
 	params := qr.ClientProfileParams{
-		Name:           *name,
+		Name:           cleanName,
 		Host:           *host,
 		Port:           *port,
 		SNI:            *sni,
@@ -196,12 +211,13 @@ func runPeerQRInternal(args []string) error {
 
 	effectiveCertPath := *certPath
 	suggestedIP := strings.TrimSpace(*assignedIP)
+	var loadedCfg *config.ParsedConfig
 
 	if *configPath != "" {
 		if info, err := os.Stat(*configPath); err == nil && info.Mode().Perm()&0o077 != 0 {
 			fmt.Fprintf(os.Stderr, "warning: config file %q has permissive mode %04o; recommend chmod 600\n", *configPath, info.Mode().Perm())
 		}
-		cfg, err := config.Load(*configPath)
+		cfg, err := config.LoadWithOptions(*configPath, config.LoadOptions{AllowEmptyPeers: true})
 		if err != nil {
 			return fmt.Errorf("load config: %w", err)
 		}
@@ -210,12 +226,13 @@ func runPeerQRInternal(args []string) error {
 		for _, p := range cfg.PeersByPub {
 			p.PSK.Zero()
 		}
+		loadedCfg = cfg
 
 		params.ServerPub = cfg.ServerPub
 		params.UpgradePath = cfg.Raw.Protocol.UpgradePath
 		params.TokenHeader = cfg.Raw.Protocol.TokenHeader
 		params.ResponseHeader = cfg.Raw.Protocol.ResponseHeader
-		params.MaxPadding = cfg.Raw.Protocol.MaxPadding
+		params.MaxPadding = cfg.MaxPadding
 		if effectiveCertPath == "" {
 			effectiveCertPath = cfg.Raw.TLS.CertFile
 		}
@@ -234,8 +251,11 @@ func runPeerQRInternal(args []string) error {
 			return fmt.Errorf("either -config or -server-pub is required")
 		}
 		sp, err := crypto.ParseKey(*serverPubStr)
-		if err != nil || sp.IsZero() {
-			return fmt.Errorf("invalid -server-pub: %v", err)
+		if err != nil {
+			return fmt.Errorf("invalid -server-pub: %w", err)
+		}
+		if sp.IsZero() {
+			return fmt.Errorf("invalid -server-pub: all-zero key rejected")
 		}
 		params.ServerPub = sp
 		if suggestedIP != "" {
@@ -270,6 +290,7 @@ func runPeerQRInternal(args []string) error {
 			return fmt.Errorf("derive client public key: %w", err)
 		}
 		params.ClientPriv = priv
+		priv.Zero()
 		clientPub = pub
 	} else {
 		priv, pub, err := crypto.GenerateKeyPair()
@@ -277,26 +298,41 @@ func runPeerQRInternal(args []string) error {
 			return fmt.Errorf("generate client keypair: %w", err)
 		}
 		params.ClientPriv = priv
+		priv.Zero()
 		clientPub = pub
 	}
 	defer params.ClientPriv.Zero()
 
+	if clientPub == params.ServerPub {
+		return fmt.Errorf("client public key cannot equal server public key")
+	}
+	if loadedCfg != nil {
+		if _, dup := loadedCfg.PeersByPub[clientPub]; dup {
+			return fmt.Errorf("client public key is already configured in %s", *configPath)
+		}
+	}
+
 	if *pskStr != "" {
 		psk, err := crypto.ParseKey(*pskStr)
-		if err != nil || psk.IsZero() {
-			return fmt.Errorf("invalid -psk: %v", err)
+		if err != nil {
+			return fmt.Errorf("invalid -psk: %w", err)
+		}
+		if psk.IsZero() {
+			return fmt.Errorf("invalid -psk: all-zero preshared key rejected")
 		}
 		params.PSK = psk
+		psk.Zero()
 	} else if *withPSK {
 		psk, err := crypto.GeneratePresharedKey()
 		if err != nil {
 			return fmt.Errorf("generate PSK: %w", err)
 		}
 		params.PSK = psk
+		psk.Zero()
 	}
 	defer params.PSK.Zero()
 
-	uri, err := qr.BuildURI(params)
+	uri, err := qr.BuildURI(&params)
 	if err != nil {
 		return fmt.Errorf("build provisioning URI: %w", err)
 	}
@@ -306,17 +342,24 @@ func runPeerQRInternal(args []string) error {
 		return fmt.Errorf("render QR code: %w", err)
 	}
 
+	peerSnippet := []config.PeerConfig{{
+		Name:         params.Name,
+		PublicKey:    clientPub.String(),
+		PresharedKey: func() string { if !params.PSK.IsZero() { return params.PSK.String() }; return "" }(),
+		AssignedIP:   suggestedIP,
+	}}
+	yamlBytes, err := yaml.Marshal(peerSnippet)
+	if err != nil {
+		return fmt.Errorf("marshal peer yaml: %w", err)
+	}
+	defer crypto.ZeroBytes(yamlBytes)
+
 	fmt.Println("=== VeilTLS Peer Provisioning ===")
 	fmt.Println("1) Add this peer under `peers:` in server config.yaml (and restart server):")
 	fmt.Println()
-	fmt.Printf("  - name: %q\n", params.Name)
-	fmt.Printf("    public_key: %q\n", clientPub.String())
-	if !params.PSK.IsZero() {
-		fmt.Printf("    preshared_key: %q\n", params.PSK.String())
-	} else {
-		fmt.Println(`    preshared_key: ""`)
+	for _, line := range strings.Split(strings.TrimRight(string(yamlBytes), "\n"), "\n") {
+		fmt.Printf("  %s\n", line)
 	}
-	fmt.Printf("    assigned_ip: %q\n", suggestedIP)
 	fmt.Println()
 	fmt.Println("2) Scan this QR code in the VeilVPN Android app (+ -> Scan QR Code):")
 	fmt.Println()

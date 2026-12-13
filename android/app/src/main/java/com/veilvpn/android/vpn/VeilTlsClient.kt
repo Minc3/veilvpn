@@ -54,27 +54,30 @@ object VeilTlsClient {
 
     fun connect(
         cfg: VeilTlsConfig,
-        protectSocket: (Socket) -> Boolean
+        protectSocket: (Socket) -> Boolean,
+        onSocketCreated: (Socket) -> Unit = {}
     ): EstablishedTunnel {
         val host = cfg.serverHost.trim()
-        require(host.isNotEmpty() && !hasControlOrSpace(host)) { "Invalid VeilTLS server host" }
+        require(isStrictPrintableAscii(host) && host.none { it in "/@?#[]" }) { "Invalid VeilTLS server host" }
         val port = cfg.serverPort.coerceIn(1, 65535)
         val sniHost = cfg.sniHost.trim().ifEmpty { host }
-        require(!hasControlOrSpace(sniHost)) { "Invalid TLS SNI hostname" }
+        require(isStrictPrintableAscii(sniHost) && sniHost.none { it in "/@?#[]" }) { "Invalid TLS SNI hostname" }
         val upgradePath = cfg.upgradePath.trim().ifEmpty { "/api/v1/sync" }
-        require(upgradePath.startsWith("/") && !hasControlOrSpace(upgradePath)) {
-            "Upgrade path must start with '/' and contain no whitespace or control characters"
+        require(upgradePath.startsWith("/") && isStrictPrintableAscii(upgradePath) && !upgradePath.contains('?') && !upgradePath.contains('#')) {
+            "Upgrade path must start with '/', be printable ASCII, and contain no '?', '#', or whitespace"
         }
         val tokenHeader = cfg.tokenHeader.trim().ifEmpty { "X-Veil-Token" }
         val responseHeader = cfg.responseHeader.trim().ifEmpty { "X-Veil-Session" }
         require(HEADER_NAME_REGEX.matches(tokenHeader)) { "Invalid token header name" }
         require(HEADER_NAME_REGEX.matches(responseHeader)) { "Invalid response header name" }
+        require(isValidSpkiPin(cfg.spkiPin)) { "Invalid TLS SPKI pin format (expected sha256/<base64>)" }
 
         val clientPriv = VeilTlsCrypto.parseKey(cfg.clientPrivateKey)
         val serverPub = VeilTlsCrypto.parseKey(cfg.serverPublicKey)
         val psk = if (cfg.presharedKey.isBlank()) ByteArray(0) else VeilTlsCrypto.parseKey(cfg.presharedKey)
 
         val rawSocket = Socket()
+        onSocketCreated(rawSocket)
         try {
             // Bind to an ephemeral local port BEFORE protectSocket() so the OS file descriptor
             // is allocated prior to VpnService.protect(socket) on real Android devices.
@@ -89,6 +92,7 @@ object VeilTlsClient {
 
             val sslContext = buildSslContext(cfg.spkiPin.trim())
             val sslSocket = sslContext.socketFactory.createSocket(rawSocket, sniHost, port, true) as SSLSocket
+            onSocketCreated(sslSocket)
             sslSocket.enabledProtocols = arrayOf("TLSv1.3")
             val params = sslSocket.sslParameters
             if (isValidHostname(sniHost)) {
@@ -198,8 +202,10 @@ object VeilTlsClient {
     fun isValidSpkiPin(spkiPin: String): Boolean {
         val trimmed = spkiPin.trim()
         if (trimmed.isEmpty()) return true
-        val normalized = trimmed.removePrefix("sha256/").trim()
-        return runCatching { Base64.getDecoder().decode(normalized).size == 32 }.getOrDefault(false)
+        if (!trimmed.startsWith("sha256/")) return false
+        val b64 = trimmed.removePrefix("sha256/")
+        if (!isStrictPrintableAscii(b64)) return false
+        return runCatching { Base64.getDecoder().decode(b64).size == 32 }.getOrDefault(false)
     }
 
     private fun buildSslContext(spkiPin: String): SSLContext {
@@ -209,15 +215,10 @@ object VeilTlsClient {
             return ctx
         }
 
-        val normalizedPin = spkiPin.removePrefix("sha256/").trim()
-        val expectedHash = try {
-            Base64.getDecoder().decode(normalizedPin)
-        } catch (e: IllegalArgumentException) {
-            throw SecurityException("Invalid SPKI pin format (expected sha256/<base64>)", e)
+        if (!isValidSpkiPin(spkiPin)) {
+            throw SecurityException("Invalid SPKI pin format (expected sha256/<32-byte-base64>)")
         }
-        if (expectedHash.size != 32) {
-            throw SecurityException("SPKI pin must be 32-byte SHA-256 Base64 digest")
-        }
+        val expectedHash = Base64.getDecoder().decode(spkiPin.removePrefix("sha256/"))
 
         val pinningTm = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
@@ -301,6 +302,6 @@ object VeilTlsClient {
         return true
     }
 
-    private fun hasControlOrSpace(s: String): Boolean =
-        s.any { it <= ' ' || it.code == 127 }
+    private fun isStrictPrintableAscii(s: String): Boolean =
+        s.isNotEmpty() && s.all { it.code in 0x21..0x7E }
 }

@@ -99,18 +99,20 @@ func NewFrameConnWithLimit(rw io.ReadWriter, sendKey, recvKey Key, maxPad int, m
 	return fc, nil
 }
 
-// Close permanently poisons the FrameConn and releases cipher state references.
+// Close permanently poisons the FrameConn, wipes reusable plaintext/PRNG backing buffers,
+// and releases cipher state references.
 func (f *FrameConn) Close() {
 	f.sendMu.Lock()
 	f.sendBroken = true
 	f.sendAEAD = nil
-	ZeroBytes(f.sendPTBuf)
+	ZeroBytes(f.sendPTBuf[:cap(f.sendPTBuf)])
+	ZeroBytes(f.padRandBuf[:])
 	f.sendMu.Unlock()
 
 	f.recvMu.Lock()
 	f.recvBroken = true
 	f.recvAEAD = nil
-	ZeroBytes(f.recvPTBuf)
+	ZeroBytes(f.recvPTBuf[:cap(f.recvPTBuf)])
 	f.recvMu.Unlock()
 }
 

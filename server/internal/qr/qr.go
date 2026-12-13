@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Minc3/veilvpn/server/internal/crypto"
 	qrcode "github.com/skip2/go-qrcode"
@@ -38,9 +40,39 @@ type ClientProfileParams struct {
 	MaxPadding     int
 }
 
+// SanitizeDisplayName validates and normalizes a peer/profile name (1..64 printable UTF-8 runes,
+// rejecting C0/C1/DEL control chars, BiDi overrides, and invalid UTF-8).
+func SanitizeDisplayName(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("profile/peer name cannot be empty")
+	}
+	if !utf8.ValidString(trimmed) {
+		return "", errors.New("profile/peer name must be valid UTF-8")
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || r == '\u200e' || r == '\u200f' ||
+			(r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+			return "", errors.New("profile/peer name cannot contain control or BiDi override characters")
+		}
+		count++
+		if count > 64 {
+			return "", errors.New("profile/peer name exceeds 64 characters")
+		}
+		b.WriteRune(r)
+	}
+	return b.String(), nil
+}
+
 // BuildURI encodes a VeilTLS client configuration into a compact veiltls://v1/ URI
 // omitting default values to keep the QR code version small and easy to scan.
-func BuildURI(p ClientProfileParams) (string, error) {
+// Takes a pointer to avoid duplicating private key / PSK bytes on the stack.
+func BuildURI(p *ClientProfileParams) (string, error) {
+	if p == nil {
+		return "", errors.New("params cannot be nil")
+	}
 	host := strings.TrimSpace(p.Host)
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		inner := host[1 : len(host)-1]
@@ -50,8 +82,8 @@ func BuildURI(p ClientProfileParams) (string, error) {
 			return "", fmt.Errorf("invalid bracketed IPv6 host %q", host)
 		}
 	}
-	if host == "" || hasControlOrSpace(host) || strings.ContainsAny(host, "/@?#[]") {
-		return "", errors.New("valid server host is required")
+	if host == "" || !isPrintableASCII(host) || strings.ContainsAny(host, "/@?#[]") {
+		return "", errors.New("valid printable ASCII server host is required")
 	}
 	if strings.Contains(host, ":") {
 		addr, err := netip.ParseAddr(host)
@@ -85,19 +117,20 @@ func BuildURI(p ClientProfileParams) (string, error) {
 		q.Set("psk", p.PSK.String())
 	}
 	if sni := strings.TrimSpace(p.SNI); sni != "" && sni != host {
-		if hasControlOrSpace(sni) || strings.ContainsAny(sni, "/@?#") {
+		if !isPrintableASCII(sni) || strings.ContainsAny(sni, "/@?#[]") {
 			return "", fmt.Errorf("invalid SNI hostname %q", sni)
 		}
 		q.Set("sni", sni)
 	}
 	if pin := strings.TrimSpace(p.SPKIPin); pin != "" {
-		if !isValidSPKIPin(pin) {
+		canonicalPin, ok := CanonicalSPKIPin(pin)
+		if !ok {
 			return "", fmt.Errorf("invalid SPKI pin %q (expected sha256/<32-byte-base64>)", pin)
 		}
-		q.Set("pin", pin)
+		q.Set("pin", canonicalPin)
 	}
 	if path := strings.TrimSpace(p.UpgradePath); path != "" && path != DefaultUpgradePath {
-		if !strings.HasPrefix(path, "/") || hasControlOrSpace(path) {
+		if !strings.HasPrefix(path, "/") || !isPrintableASCII(path) || strings.ContainsAny(path, "?#") {
 			return "", fmt.Errorf("invalid upgrade path %q", path)
 		}
 		q.Set("path", path)
@@ -117,11 +150,12 @@ func BuildURI(p ClientProfileParams) (string, error) {
 	if p.MaxPadding != DefaultMaxPadding {
 		q.Set("pad", strconv.Itoa(p.MaxPadding))
 	}
-	if name := strings.TrimSpace(p.Name); name != "" {
-		if len(name) > 64 {
-			name = name[:64]
+	if strings.TrimSpace(p.Name) != "" {
+		cleanName, err := SanitizeDisplayName(p.Name)
+		if err != nil {
+			return "", err
 		}
-		q.Set("name", name)
+		q.Set("name", cleanName)
 	}
 
 	u := &url.URL{
@@ -190,13 +224,16 @@ func RenderTerminal(content string, plainUTF8 bool) (string, error) {
 	return b.String(), nil
 }
 
-func hasControlOrSpace(s string) bool {
+func isPrintableASCII(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
-		if s[i] <= 0x20 || s[i] == 0x7f {
-			return true
+		if s[i] <= 0x20 || s[i] >= 0x7f {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func isValidHeaderName(name string) bool {
@@ -213,8 +250,18 @@ func isValidHeaderName(name string) bool {
 	return true
 }
 
-func isValidSPKIPin(pin string) bool {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(pin, "sha256/"))
-	raw, err := base64.StdEncoding.DecodeString(trimmed)
-	return err == nil && len(raw) == 32
+// CanonicalSPKIPin validates strict "sha256/<32-byte-base64>" syntax with no internal whitespace.
+func CanonicalSPKIPin(pin string) (string, bool) {
+	if !strings.HasPrefix(pin, "sha256/") {
+		return "", false
+	}
+	b64 := pin[len("sha256/"):]
+	if !isPrintableASCII(b64) {
+		return "", false
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(raw) != 32 {
+		return "", false
+	}
+	return "sha256/" + base64.StdEncoding.EncodeToString(raw), true
 }

@@ -12,20 +12,26 @@ import com.veilvpn.android.model.VeilTlsConfig
 import com.veilvpn.android.model.VpnProfile
 import com.veilvpn.android.model.VpnType
 import com.veilvpn.android.model.WireGuardConfig
+import com.veilvpn.android.routing.CidrCalculator
 import com.veilvpn.android.routing.IPv4Cidr
 import com.veilvpn.android.vpn.VeilTlsClient
 import com.wireguard.config.InetEndpoint
 import com.wireguard.config.InetNetwork
-import java.net.URLDecoder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -33,7 +39,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Stores VPN profiles (containing WireGuard and VeilTLS private keys) encrypted at rest
- * using an Android Keystore hardware-backed AES-256-GCM key.
+ * using an Android Keystore hardware-backed (StrongBox when available, TEE fallback) AES-256-GCM key.
  */
 class ProfileRepository(context: Context) {
     private val appContext = context.applicationContext
@@ -99,17 +105,27 @@ class ProfileRepository(context: Context) {
         val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing
 
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
         val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-        kg.init(spec)
-        return kg.generateKey()
+        fun buildSpec(strongBox: Boolean): KeyGenParameterSpec =
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .apply {
+                    if (strongBox) setIsStrongBoxBacked(true)
+                }
+                .build()
+
+        return try {
+            kg.init(buildSpec(strongBox = true))
+            kg.generateKey()
+        } catch (_: Exception) {
+            kg.init(buildSpec(strongBox = false))
+            kg.generateKey()
+        }
     }
 
     private fun saveToDisk(profiles: List<VpnProfile>) {
@@ -161,13 +177,15 @@ class ProfileRepository(context: Context) {
             val iv = bytes.copyOfRange(1, 1 + ivLen)
             val ct = bytes.copyOfRange(1 + ivLen, bytes.size)
             val key = getOrCreateKey()
+            var migratedFromLegacy = false
             val plaintext = try {
                 val cipher = Cipher.getInstance(CIPHER_TRANSFORM)
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
                 cipher.updateAAD(STORAGE_AAD)
                 cipher.doFinal(ct)
-            } catch (_: Exception) {
-                // Backward-compatible read for pre-AAD encrypted stores; re-saved with AAD on next write.
+            } catch (_: AEADBadTagException) {
+                // Backward-compatible read for pre-AAD encrypted stores; immediately re-encrypted with AAD below.
+                migratedFromLegacy = true
                 val legacy = Cipher.getInstance(CIPHER_TRANSFORM)
                 legacy.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
                 legacy.doFinal(ct)
@@ -177,9 +195,13 @@ class ProfileRepository(context: Context) {
             } finally {
                 plaintext.fill(0)
             }
+            val decoded = json.decodeFromString<List<VpnProfile>>(text)
+            if (migratedFromLegacy) {
+                runCatching { saveToDisk(decoded) }
+            }
             loadFailed = false
             _storageError.value = null
-            json.decodeFromString<List<VpnProfile>>(text)
+            decoded
         } catch (e: Exception) {
             loadFailed = true
             _storageError.value = "Could not decrypt saved profiles (${e.message}); existing file preserved."
@@ -195,18 +217,40 @@ class ProfileRepository(context: Context) {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEY_ALIAS = "veilvpn_profile_storage_v1"
         private const val CIPHER_TRANSFORM = "AES/GCM/NoPadding"
+        private const val MAX_QR_QUERY_PARAMS = 32
+        private const val MAX_WG_ALLOWED_IPS = 128
+        private const val MAX_WG_ADDRESSES = 16
         private val STORAGE_AAD = "veilvpn_profiles_v1".toByteArray(Charsets.UTF_8)
         private val HEADER_NAME_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
+
+        /**
+         * Validates and normalizes a user-visible profile name (1..64 chars, no control or BiDi override chars).
+         */
+        fun sanitizeDisplayName(raw: String, fallback: String = "VPN Profile"): String {
+            require(raw.none { isUnsafeControlOrBidi(it) }) {
+                "Profile name cannot contain control or directional override characters"
+            }
+            val trimmed = raw.trim().take(64)
+            return trimmed.ifEmpty { fallback.take(64) }
+        }
+
+        private fun isUnsafeControlOrBidi(c: Char): Boolean {
+            if (c < ' ' || c.code == 0x7F || c.code in 0x80..0x9F) return true
+            return c == '\u200E' || c == '\u200F' ||
+                c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
+        }
+
+        private fun isStrictPrintableAscii(s: String): Boolean =
+            s.isNotEmpty() && s.all { it.code in 0x21..0x7E }
 
         /**
          * Unified QR payload parser: dispatches `veiltls://` URIs to VeilTLS (HTTPS/443)
          * and standard `[Interface]`/`[Peer]` configs to WireGuard.
          */
         fun parseQrPayload(rawQr: String): VpnProfile {
+            require(rawQr.length <= 4096) { "QR payload exceeds 4 KB limit" }
             val trimmed = rawQr.trim()
-            require(trimmed.isNotEmpty() && trimmed.length <= 4096) {
-                "QR payload is empty or exceeds 4 KB limit"
-            }
+            require(trimmed.isNotEmpty()) { "QR payload is empty" }
             return if (trimmed.startsWith("veiltls://", ignoreCase = true)) {
                 parseVeilTlsUri(trimmed)
             } else {
@@ -220,8 +264,11 @@ class ProfileRepository(context: Context) {
          * Supports both RFC 3986 percent-encoded IPv6 brackets (`%5B...%5D`) and literal `[...]`.
          */
         fun parseVeilTlsUri(rawUri: String): VpnProfile {
+            require(rawUri.length <= 4096) { "VeilTLS URI exceeds maximum allowed size" }
+            require(rawUri.none { it.code < 0x20 || it.code == 0x7F }) {
+                "VeilTLS URI contains control characters"
+            }
             val trimmed = rawUri.trim()
-            require(trimmed.length <= 4096) { "VeilTLS URI exceeds maximum allowed size" }
             require(!trimmed.contains("#")) { "Unexpected fragment in VeilTLS URI" }
 
             val schemeSep = trimmed.indexOf("://")
@@ -242,37 +289,38 @@ class ProfileRepository(context: Context) {
             require(slashIdx > 0) { "Missing host path in VeilTLS URI" }
             val versionSegment = authorityAndPath.substring(0, slashIdx)
             require(versionSegment.equals("v1", ignoreCase = true)) {
-                "Unsupported VeilTLS URI version: $versionSegment"
+                "Unsupported VeilTLS URI version"
             }
 
-            val hostPortRaw = decodePercentPath(authorityAndPath.substring(slashIdx + 1)).trim()
-            require(hostPortRaw.isNotEmpty() && !hostPortRaw.contains("/")) {
+            val hostPortDecoded = decodePercentStrict(authorityAndPath.substring(slashIdx + 1), plusAsSpace = false)
+            require(isStrictPrintableAscii(hostPortDecoded) && !hostPortDecoded.contains("/")) {
                 "Invalid server host path in VeilTLS URI"
             }
-            val (host, port) = parseHostAndPort(hostPortRaw)
-            require(host.isNotEmpty() && host.none { it <= ' ' || it.code == 127 } && host.none { it in "/@?#[]" }) {
+            val (host, port) = parseHostAndPort(hostPortDecoded)
+            require(isStrictPrintableAscii(host) && host.none { it in "/@?#[]" }) {
                 "Invalid server host"
             }
-            require(port in 1..65535) { "Invalid server port: $port" }
+            require(port in 1..65535) { "Invalid server port" }
 
-            val params = parseQueryParams(rawQuery)
-            val serverPub = params["pub"].orEmpty().trim()
-            val clientPriv = params["priv"].orEmpty().trim()
-            val psk = params["psk"].orEmpty().trim()
-            val sni = params["sni"].orEmpty().trim()
-            val pin = params["pin"].orEmpty().trim()
-            val path = params["path"].orEmpty().trim().ifEmpty { "/api/v1/sync" }
-            val tokenHeader = params["th"].orEmpty().trim().ifEmpty { "X-Veil-Token" }
-            val responseHeader = params["rh"].orEmpty().trim().ifEmpty { "X-Veil-Session" }
-            val maxPadStr = params["pad"].orEmpty().trim()
+            val params = parseQueryParamsStrict(rawQuery)
+            val serverPub = params["pub"].orEmpty()
+            val clientPriv = params["priv"].orEmpty()
+            val psk = params["psk"].orEmpty()
+            val sni = params["sni"].orEmpty()
+            val pin = params["pin"].orEmpty()
+            val path = params["path"].orEmpty().ifEmpty { "/api/v1/sync" }
+            val tokenHeader = params["th"].orEmpty().ifEmpty { "X-Veil-Token" }
+            val responseHeader = params["rh"].orEmpty().ifEmpty { "X-Veil-Session" }
+            val maxPadStr = params["pad"].orEmpty()
             val maxPad = if (maxPadStr.isEmpty()) 48 else {
                 maxPadStr.toIntOrNull()
                     ?: throw IllegalArgumentException("Invalid padding value")
             }
-            val name = params["name"].orEmpty().trim().take(64).ifEmpty { "HTTPS/443 ($host)" }
+            val rawName = params["name"].orEmpty()
+            val name = sanitizeDisplayName(rawName, fallback = "HTTPS/443 ($host)")
 
-            require(serverPub.isNotEmpty()) { "Missing server public key (pub)" }
-            require(clientPriv.isNotEmpty()) { "Missing client private key (priv)" }
+            require(serverPub.isNotEmpty() && isStrictPrintableAscii(serverPub)) { "Missing or invalid server public key" }
+            require(clientPriv.isNotEmpty() && isStrictPrintableAscii(clientPriv)) { "Missing or invalid client private key" }
 
             val serverPubBytes = VeilTlsCrypto.parseKey(serverPub)
             require(serverPubBytes.any { it != 0.toByte() }) { "Server public key cannot be all zeros" }
@@ -285,6 +333,7 @@ class ProfileRepository(context: Context) {
             }
 
             if (psk.isNotEmpty()) {
+                require(isStrictPrintableAscii(psk)) { "Invalid preshared key encoding" }
                 val pskBytes = VeilTlsCrypto.parseKey(psk)
                 try {
                     require(pskBytes.any { it != 0.toByte() }) { "Preshared key cannot be all zeros" }
@@ -293,15 +342,19 @@ class ProfileRepository(context: Context) {
                 }
             }
 
-            require(sni.none { it <= ' ' || it.code == 127 }) { "Invalid SNI hostname" }
+            if (sni.isNotEmpty()) {
+                require(isStrictPrintableAscii(sni) && sni.none { it in "/@?#[]" }) {
+                    "Invalid SNI hostname"
+                }
+            }
             require(VeilTlsClient.isValidSpkiPin(pin)) { "Invalid TLS SPKI pin" }
-            require(path.startsWith("/") && path.none { it <= ' ' || it.code == 127 }) {
+            require(path.startsWith("/") && isStrictPrintableAscii(path) && !path.contains('?') && !path.contains('#')) {
                 "Invalid HTTPS upgrade path"
             }
             require(HEADER_NAME_REGEX.matches(tokenHeader)) { "Invalid token header name" }
             require(HEADER_NAME_REGEX.matches(responseHeader)) { "Invalid response header name" }
             require(maxPad in 0..VeilTlsCrypto.MAX_PADDING_LEN) {
-                "Invalid padding range (0..${VeilTlsCrypto.MAX_PADDING_LEN})"
+                "Invalid padding range"
             }
 
             return VpnProfile(
@@ -334,7 +387,7 @@ class ProfileRepository(context: Context) {
                 val closeIdx = hostPort.indexOf(']')
                 require(closeIdx > 1) { "Invalid IPv6 host literal" }
                 val host = hostPort.substring(1, closeIdx)
-                require(host.contains(':')) { "Bracketed host must be an IPv6 literal" }
+                require(isValidIPv6Literal(host)) { "Bracketed host must be a valid IPv6 literal" }
                 val rest = hostPort.substring(closeIdx + 1)
                 val port = when {
                     rest.isEmpty() -> 443
@@ -358,36 +411,90 @@ class ProfileRepository(context: Context) {
             }
         }
 
-        private fun decodePercentPath(raw: String): String {
-            val out = StringBuilder(raw.length)
-            var i = 0
-            while (i < raw.length) {
-                val c = raw[i]
-                if (c == '%' && i + 2 < raw.length) {
-                    val hex = raw.substring(i + 1, i + 3).toIntOrNull(16)
-                        ?: throw IllegalArgumentException("Invalid percent-encoding in host path")
-                    out.append(hex.toChar())
-                    i += 3
-                } else {
-                    out.append(c)
-                    i++
-                }
-            }
-            return out.toString()
+        private fun isValidIPv6Literal(host: String): Boolean {
+            if (!host.contains(':') || !host.all { it in "0123456789abcdefABCDEF:." }) return false
+            return runCatching { InetAddress.getByName("[$host]") is Inet6Address }.getOrDefault(false)
         }
 
-        private fun parseQueryParams(rawQuery: String): Map<String, String> {
+        private fun parseQueryParamsStrict(rawQuery: String): Map<String, String> {
             if (rawQuery.isEmpty()) return emptyMap()
-            val out = mutableMapOf<String, String>()
-            for (pair in rawQuery.split("&")) {
+            val pairs = rawQuery.split("&")
+            require(pairs.size <= MAX_QR_QUERY_PARAMS) { "Too many query parameters" }
+            val out = LinkedHashMap<String, String>(pairs.size)
+            for (pair in pairs) {
                 if (pair.isEmpty()) continue
                 val eq = pair.indexOf('=')
-                if (eq <= 0) continue
-                val k = URLDecoder.decode(pair.substring(0, eq), Charsets.UTF_8.name())
-                val v = URLDecoder.decode(pair.substring(eq + 1), Charsets.UTF_8.name())
+                require(eq > 0) { "Malformed query parameter" }
+                val k = decodePercentStrict(pair.substring(0, eq), plusAsSpace = true)
+                val v = decodePercentStrict(pair.substring(eq + 1), plusAsSpace = true)
+                require(!out.containsKey(k)) { "Duplicate query parameter rejected" }
                 out[k] = v
             }
             return out
+        }
+
+        /**
+         * Strict RFC 3986 byte-level percent decoder:
+         * - Accepts only ASCII hex pairs [0-9A-Fa-f]{2} (rejects signed hex like %-1 or truncated %)
+         * - Rejects NUL bytes (%00)
+         * - Validates UTF-8 strictly with CodingErrorAction.REPORT
+         */
+        private fun decodePercentStrict(raw: String, plusAsSpace: Boolean): String {
+            val bytes = ByteArrayOutputStream(raw.length)
+            var i = 0
+            while (i < raw.length) {
+                val c = raw[i]
+                when {
+                    c == '%' -> {
+                        require(i + 2 < raw.length) { "Truncated percent-encoding" }
+                        val hi = hexNibble(raw[i + 1])
+                        val lo = hexNibble(raw[i + 2])
+                        require(hi >= 0 && lo >= 0) { "Invalid hex escape in URI" }
+                        val b = (hi shl 4) or lo
+                        require(b != 0) { "NUL byte rejected in URI" }
+                        bytes.write(b)
+                        i += 3
+                    }
+                    c == '+' && plusAsSpace -> {
+                        bytes.write(' '.code)
+                        i++
+                    }
+                    else -> {
+                        require(c.code != 0) { "NUL character rejected in URI" }
+                        when {
+                            Character.isHighSurrogate(c) -> {
+                                require(i + 1 < raw.length && Character.isLowSurrogate(raw[i + 1])) {
+                                    "Invalid UTF-16 surrogate in URI"
+                                }
+                                bytes.write(raw.substring(i, i + 2).toByteArray(Charsets.UTF_8))
+                                i += 2
+                            }
+                            Character.isLowSurrogate(c) -> {
+                                throw IllegalArgumentException("Invalid UTF-16 surrogate in URI")
+                            }
+                            else -> {
+                                bytes.write(c.toString().toByteArray(Charsets.UTF_8))
+                                i++
+                            }
+                        }
+                    }
+                }
+            }
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            return try {
+                decoder.decode(ByteBuffer.wrap(bytes.toByteArray())).toString()
+            } catch (_: Exception) {
+                throw IllegalArgumentException("Invalid UTF-8 sequence in URI")
+            }
+        }
+
+        private fun hexNibble(c: Char): Int = when (c) {
+            in '0'..'9' -> c - '0'
+            in 'a'..'f' -> 10 + (c - 'a')
+            in 'A'..'F' -> 10 + (c - 'A')
+            else -> -1
         }
 
         /**
@@ -395,6 +502,7 @@ class ProfileRepository(context: Context) {
          */
         fun parseWireGuardConf(name: String, confText: String): VpnProfile {
             require(confText.length <= 8192) { "WireGuard configuration exceeds maximum allowed size (8 KB)" }
+            val cleanName = sanitizeDisplayName(name, fallback = "Imported WireGuard")
             var section = ""
             var peerCount = 0
             var privKey = ""
@@ -433,7 +541,13 @@ class ProfileRepository(context: Context) {
                             "publickey" -> pubKey = value
                             "presharedkey" -> psk = value
                             "endpoint" -> endpoint = value
-                            "allowedips" -> allowedIps.addAll(value.split(",").map { it.trim() }.filter { it.isNotEmpty() })
+                            "allowedips" -> {
+                                val tokens = value.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                                require(allowedIps.size + tokens.size <= MAX_WG_ALLOWED_IPS) {
+                                    "Too many AllowedIPs entries (max $MAX_WG_ALLOWED_IPS)"
+                                }
+                                allowedIps.addAll(tokens)
+                            }
                             "persistentkeepalive" -> value.toIntOrNull()?.let { keepalive = it }
                         }
                     }
@@ -462,28 +576,47 @@ class ProfileRepository(context: Context) {
                     pskBytes.fill(0)
                 }
             }
-            addresses.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { InetNetwork.parse(it) }
+            val addrTokens = addresses.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            require(addrTokens.size in 1..MAX_WG_ADDRESSES) { "Invalid number of Interface.Address entries" }
+            addrTokens.forEach { InetNetwork.parse(it) }
             InetEndpoint.parse(endpoint)
 
-            val ipv4Allowed = allowedIps
+            val parsedIpv4Allowed = allowedIps
                 .filter { !it.contains(":") }
                 .map { token ->
-                    IPv4Cidr.parse(token)?.toString()
-                        ?: throw IllegalArgumentException("Invalid IPv4 AllowedIPs entry: $token")
+                    IPv4Cidr.parse(token)
+                        ?: throw IllegalArgumentException("Invalid IPv4 AllowedIPs entry")
                 }
+            val coalescedAllowed = CidrCalculator.coalesce(parsedIpv4Allowed)
+            val isFullTunnel = coalescedAllowed.isEmpty() || coalescedAllowed.any { it.prefixLength == 0 }
+            val ipv4Allowed = parsedIpv4Allowed
+                .map { it.toString() }
                 .ifEmpty { listOf("0.0.0.0/0") }
 
             val dnsList = dns.split(",")
                 .map { it.trim() }
                 .filter { it.isNotEmpty() && IPv4Cidr.parseIPv4(it) != null }
 
+            // Full-tunnel configs fail closed to VPN_SERVER (with 1.1.1.1 fallback) so DNS never leaks.
+            // Split-tunnel configs (e.g. AllowedIPs = 10.0.0.0/8) that omit DNS keep BYPASS_VPN so
+            // public internet DNS continues using the phone's default Wi-Fi/cellular path.
+            val dnsRoutingMode: DnsRoutingMode
+            val effectiveDns: List<String>
+            if (!isFullTunnel && dnsList.isEmpty()) {
+                dnsRoutingMode = DnsRoutingMode.BYPASS_VPN
+                effectiveDns = emptyList()
+            } else {
+                dnsRoutingMode = DnsRoutingMode.VPN_SERVER
+                effectiveDns = dnsList.ifEmpty { listOf("1.1.1.1") }
+            }
+
             return VpnProfile(
-                name = name.ifBlank { "Imported WireGuard" },
+                name = cleanName,
                 type = VpnType.WIREGUARD,
                 wireGuard = WireGuardConfig(
                     privateKey = privKey,
                     addresses = addresses,
-                    dns = dnsList.joinToString(", ").ifEmpty { "1.1.1.1" },
+                    dns = effectiveDns.joinToString(", "),
                     mtu = mtu.coerceIn(576, 1500),
                     peerPublicKey = pubKey,
                     presharedKey = psk,
@@ -494,7 +627,7 @@ class ProfileRepository(context: Context) {
                     appRoutingMode = AppRoutingMode.ALL_APPS,
                     includedCidrs = ipv4Allowed,
                     excludedCidrs = emptyList(),
-                    dnsRoutingMode = if (dnsList.isNotEmpty()) DnsRoutingMode.VPN_SERVER else DnsRoutingMode.BYPASS_VPN,
+                    dnsRoutingMode = dnsRoutingMode,
                     customDnsServers = dnsList.ifEmpty { listOf("1.1.1.1", "9.9.9.9") }
                 )
             )

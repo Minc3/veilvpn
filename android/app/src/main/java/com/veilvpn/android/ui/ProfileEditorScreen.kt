@@ -1,5 +1,6 @@
 package com.veilvpn.android.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -8,6 +9,8 @@ import android.os.Build
 import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -29,6 +32,8 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -53,6 +58,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.veilvpn.android.crypto.VeilTlsCrypto
+import com.veilvpn.android.data.ProfileRepository
 import com.veilvpn.android.model.AppRoutingMode
 import com.veilvpn.android.model.DnsRoutingMode
 import com.veilvpn.android.model.RoutingConfig
@@ -63,6 +69,7 @@ import com.veilvpn.android.model.WireGuardConfig
 import com.veilvpn.android.routing.CidrCalculator
 import com.veilvpn.android.routing.IPv4Cidr
 import com.veilvpn.android.vpn.VeilTlsClient
+import com.veilvpn.android.vpn.WifiSsidMonitor
 import com.veilvpn.android.vpn.WireGuardController
 import com.wireguard.config.InetEndpoint
 import com.wireguard.config.InetNetwork
@@ -116,9 +123,42 @@ fun ProfileEditorScreen(
     var excludedCidrsText by remember { mutableStateOf(initRouting.excludedCidrs.joinToString(", ")) }
     var dnsMode by remember { mutableStateOf(initRouting.dnsRoutingMode) }
     var customDnsText by remember { mutableStateOf(initRouting.customDnsServers.joinToString(", ")) }
+    var autoDisableSsidsText by remember { mutableStateOf(initRouting.autoDisableSsids.joinToString(", ")) }
+    var autoDisableSubnetsText by remember { mutableStateOf(initRouting.autoDisableSubnets.joinToString(", ")) }
+
+    var hasFineLocation by remember { mutableStateOf(WifiSsidMonitor.hasForegroundLocationPermission(context)) }
+    var hasBgLocation by remember { mutableStateOf(WifiSsidMonitor.hasBackgroundLocationPermission(context)) }
+    var currentWifiSsid by remember(hasFineLocation) {
+        mutableStateOf(
+            (WifiSsidMonitor.readCurrentWifiState(context) as? WifiSsidMonitor.WifiEvent.Connected)?.ssid
+        )
+    }
+    val currentWifiSubnets = remember { WifiSsidMonitor.readCurrentWifiSubnets(context) }
+
+    val fineLocationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasFineLocation = WifiSsidMonitor.hasForegroundLocationPermission(context)
+        hasBgLocation = WifiSsidMonitor.hasBackgroundLocationPermission(context)
+        currentWifiSsid = (WifiSsidMonitor.readCurrentWifiState(context) as? WifiSsidMonitor.WifiEvent.Connected)?.ssid
+    }
+
+    val bgLocationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        hasBgLocation = WifiSsidMonitor.hasBackgroundLocationPermission(context)
+    }
 
     var showAppPicker by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
+
+    val isSplitTunnelPreview = remember(includedCidrsText) {
+        runCatching {
+            val parsed = CidrCalculator.parseListStrict(listOf(includedCidrsText))
+            val coalesced = CidrCalculator.coalesce(parsed)
+            coalesced.isNotEmpty() && coalesced.none { it.prefixLength == 0 }
+        }.getOrDefault(false)
+    }
 
     val derivedPublicKey = remember(type, wgPrivKey, veilClientPriv) {
         runCatching {
@@ -386,14 +426,16 @@ fun ProfileEditorScreen(
                 value = includedCidrsText,
                 onValueChange = { includedCidrsText = it },
                 label = { Text("Included IPv4 CIDRs (routed over VPN)") },
-                supportingText = { Text("Default: 0.0.0.0/0 (all IPv4). Example: 10.0.0.0/8, 1.1.1.1/32") },
+                supportingText = {
+                    Text("Only these IPs/subnets use the VPN; everything else uses your normal internet path. Default: 0.0.0.0/0 (all IPv4).")
+                },
                 modifier = Modifier.fillMaxWidth()
             )
             OutlinedTextField(
                 value = excludedCidrsText,
                 onValueChange = { excludedCidrsText = it },
                 label = { Text("Excluded IPv4 CIDRs (bypass VPN)") },
-                supportingText = { Text("Traffic to these IPs/subnets stays off the tunnel") },
+                supportingText = { Text("Carved out of Included CIDRs above so these IPs stay off the tunnel") },
                 modifier = Modifier.fillMaxWidth()
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -401,14 +443,32 @@ fun ProfileEditorScreen(
                     onClick = {
                         includedCidrsText = "0.0.0.0/0"
                         excludedCidrsText = ""
+                        dnsMode = DnsRoutingMode.VPN_SERVER
                     },
                     label = { Text("Full Tunnel") }
                 )
                 AssistChip(
                     onClick = {
+                        includedCidrsText = "0.0.0.0/0"
                         excludedCidrsText = CidrCalculator.LOCAL_LAN_CIDRS.joinToString(", ")
                     },
                     label = { Text("Bypass Local LAN") }
+                )
+                AssistChip(
+                    onClick = {
+                        includedCidrsText = "10.0.0.0/8"
+                        excludedCidrsText = ""
+                        dnsMode = DnsRoutingMode.BYPASS_VPN
+                    },
+                    label = { Text("Only 10.0.0.0/8 (Bypass Internet)") }
+                )
+                AssistChip(
+                    onClick = {
+                        includedCidrsText = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
+                        excludedCidrsText = ""
+                        dnsMode = DnsRoutingMode.BYPASS_VPN
+                    },
+                    label = { Text("Only Private LANs (Bypass Internet)") }
                 )
             }
 
@@ -431,6 +491,28 @@ fun ProfileEditorScreen(
                     label = { Text("Bypass VPN (System DNS)") }
                 )
             }
+            if (isSplitTunnelPreview && dnsMode != DnsRoutingMode.BYPASS_VPN) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Split-tunnel DNS notice: \"Over VPN\" sends all device DNS lookups through the tunnel. If your VPN only routes private IPs (such as 10.0.0.0/8) and not internet DNS, normal websites will stop loading unless you use Bypass VPN (System DNS).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        OutlinedButton(onClick = { dnsMode = DnsRoutingMode.BYPASS_VPN }) {
+                            Text("Use System DNS (Bypass VPN)")
+                        }
+                    }
+                }
+            }
             if (dnsMode == DnsRoutingMode.VPN_CUSTOM) {
                 OutlinedTextField(
                     value = customDnsText,
@@ -445,6 +527,120 @@ fun ProfileEditorScreen(
                     text = "DNS will use your phone's active Wi-Fi/cellular DNS servers and bypass the VPN tunnel.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            HorizontalDivider()
+            SectionHeader("Auto-Disable on Trusted Wi-Fi (SSID / Subnet)")
+            Text(
+                text = "Automatically pauses the VPN on trusted Wi-Fi and reconnects when you leave (unless you manually turned the VPN off). Uses event-driven Android callbacks (no polling).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            OutlinedTextField(
+                value = autoDisableSubnetsText,
+                onValueChange = { autoDisableSubnetsText = it },
+                label = { Text("Trusted Wi-Fi Subnets (CIDR, no Location permission needed)") },
+                supportingText = { Text("Example: 192.168.1.0/24, 10.0.0.0/24 — works even with Location off") },
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (currentWifiSubnets.isNotEmpty()) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (subnet in currentWifiSubnets) {
+                        AssistChip(
+                            onClick = {
+                                val existing = autoDisableSubnetsText.split(",", "\n")
+                                    .map { it.trim() }
+                                    .filter { it.isNotEmpty() }
+                                if (subnet !in existing) {
+                                    autoDisableSubnetsText = (existing + subnet).joinToString(", ")
+                                }
+                            },
+                            label = { Text("+ Add current subnet ($subnet)") }
+                        )
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = autoDisableSsidsText,
+                onValueChange = { autoDisableSsidsText = it },
+                label = { Text("Trusted Wi-Fi SSID Names (comma-separated)") },
+                supportingText = { Text("Example: lava, HomeWiFi (requires Android Location permission)") },
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (currentWifiSsid != null) {
+                val detected = currentWifiSsid!!
+                AssistChip(
+                    onClick = {
+                        val existing = autoDisableSsidsText.split(",", "\n")
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                        if (detected !in existing) {
+                            autoDisableSsidsText = (existing + detected).joinToString(", ")
+                        }
+                    },
+                    label = { Text("+ Add current Wi-Fi (\"$detected\")") }
+                )
+            }
+
+            val wantsSsidMatching = autoDisableSsidsText.isNotBlank()
+            if (!hasFineLocation) {
+                if (wantsSsidMatching) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Android requires Location permission to read Wi-Fi SSID names. Grant it below, or use Trusted Wi-Fi Subnets above with zero permissions.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            OutlinedButton(onClick = {
+                                fineLocationLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
+                                )
+                            }) {
+                                Text("Grant Location Permission")
+                            }
+                        }
+                    }
+                }
+            } else if (wantsSsidMatching && !hasBgLocation) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "To detect Wi-Fi SSID changes while VeilVPN is in the background, allow Location \"All the time\" (or use Trusted Wi-Fi Subnets above).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        OutlinedButton(onClick = {
+                            bgLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                        }) {
+                            Text("Allow Background Wi-Fi Detection")
+                        }
+                    }
+                }
+            }
+            if (wantsSsidMatching && hasFineLocation && !WifiSsidMonitor.isLocationServicesEnabled(context)) {
+                Text(
+                    text = "Note: System Location is currently turned off; Android hides Wi-Fi SSID names until Location is enabled (Trusted Wi-Fi Subnets still work with Location off).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
                 )
             }
 
@@ -487,7 +683,9 @@ fun ProfileEditorScreen(
                         includedCidrsText = includedCidrsText,
                         excludedCidrsText = excludedCidrsText,
                         dnsMode = dnsMode,
-                        customDnsText = customDnsText
+                        customDnsText = customDnsText,
+                        autoDisableSsidsText = autoDisableSsidsText,
+                        autoDisableSubnetsText = autoDisableSubnetsText
                     )
                     if (result.isSuccess) {
                         onSave(result.getOrThrow())
@@ -596,9 +794,12 @@ private fun validateAndBuild(
     includedCidrsText: String,
     excludedCidrsText: String,
     dnsMode: DnsRoutingMode,
-    customDnsText: String
+    customDnsText: String,
+    autoDisableSsidsText: String,
+    autoDisableSubnetsText: String
 ): Result<VpnProfile> = runCatching {
     require(name.trim().isNotEmpty()) { "Profile name is required" }
+    val cleanName = ProfileRepository.sanitizeDisplayName(name)
 
     val parsedIncluded = CidrCalculator.parseListStrict(listOf(includedCidrsText))
     val parsedExcluded = CidrCalculator.parseListStrict(listOf(excludedCidrsText))
@@ -621,21 +822,35 @@ private fun validateAndBuild(
         }
     }
 
+    val parsedAutoDisableSsids = WifiSsidMonitor.parseSsidListStrict(autoDisableSsidsText)
+    val parsedAutoDisableSubnets = CidrCalculator.parseListStrict(listOf(autoDisableSubnetsText))
+        .map { it.toString() }
+        .distinct()
+    require(parsedAutoDisableSubnets.size <= WifiSsidMonitor.MAX_TRUSTED_SUBNETS) {
+        "Too many trusted Wi-Fi subnets (max ${WifiSsidMonitor.MAX_TRUSTED_SUBNETS})"
+    }
+
     val routing = RoutingConfig(
         appRoutingMode = appMode,
         selectedPackages = selectedPackages,
         includedCidrs = included.ifEmpty { listOf("0.0.0.0/0") },
         excludedCidrs = excluded,
         dnsRoutingMode = dnsMode,
-        customDnsServers = customDns.ifEmpty { listOf("1.1.1.1", "9.9.9.9") }
+        customDnsServers = customDns.ifEmpty { listOf("1.1.1.1", "9.9.9.9") },
+        autoDisableSsids = parsedAutoDisableSsids,
+        autoDisableSubnets = parsedAutoDisableSubnets
     )
 
     val headerNameRegex = Regex("^[A-Za-z0-9_-]{1,64}$")
+    fun isStrictAscii(s: String) = s.isNotEmpty() && s.all { it.code in 0x21..0x7E }
+
     if (type == VpnType.VEIL_TLS) {
         val host = veilHost.trim()
-        require(host.isNotEmpty() && host.none { it <= ' ' }) { "Valid server host is required" }
+        require(isStrictAscii(host) && host.none { it in "/@?#[]" }) { "Valid printable ASCII server host is required" }
         val sni = veilSni.trim()
-        require(sni.none { it <= ' ' }) { "TLS SNI hostname cannot contain whitespace or control characters" }
+        require(sni.isEmpty() || (isStrictAscii(sni) && sni.none { it in "/@?#[]" })) {
+            "TLS SNI hostname must be printable ASCII without delimiters"
+        }
         val port = veilPort.trim().toIntOrNull()
         require(port != null && port in 1..65535) { "Port must be 1..65535" }
         val serverPubBytes = VeilTlsCrypto.parseKey(veilServerPub)
@@ -656,7 +871,9 @@ private fun validateAndBuild(
         }
         require(VeilTlsClient.isValidSpkiPin(veilSpkiPin)) { "TLS SPKI Pin must be sha256/<32-byte-base64>" }
         val path = veilPath.trim()
-        require(path.startsWith("/") && path.none { it <= ' ' }) { "Upgrade path must start with '/' with no whitespace" }
+        require(path.startsWith("/") && isStrictAscii(path) && !path.contains('?') && !path.contains('#')) {
+            "Upgrade path must start with '/', be printable ASCII, and contain no '?' or '#'"
+        }
         val tokHeader = veilTokenHeader.trim().ifEmpty { "X-Veil-Token" }
         val rspHeader = veilRespHeader.trim().ifEmpty { "X-Veil-Session" }
         require(headerNameRegex.matches(tokHeader)) { "Invalid Token Header name" }
@@ -667,7 +884,7 @@ private fun validateAndBuild(
         }
 
         val base = VpnProfile(
-            name = name.trim(),
+            name = cleanName,
             type = VpnType.VEIL_TLS,
             veilTls = VeilTlsConfig(
                 serverHost = host,
@@ -706,13 +923,21 @@ private fun validateAndBuild(
         require(addrs.isNotEmpty()) { "WireGuard interface address is required" }
         addrs.forEach { InetNetwork.parse(it) }
         InetEndpoint.parse(wgEndpoint.trim())
-        val mtu = wgMtu.trim().toIntOrNull() ?: 1420
+        val wgDnsTokens = wgDns.split(",", " ", "\n").map { it.trim() }.filter { it.isNotEmpty() }
+        wgDnsTokens.forEach { dns ->
+            require(IPv4Cidr.parseIPv4(dns) != null) { "Invalid Profile DNS IPv4 address: $dns" }
+        }
+        val mtu = if (wgMtu.trim().isEmpty()) 1420 else {
+            wgMtu.trim().toIntOrNull() ?: throw IllegalArgumentException("MTU must be a number (576..1500)")
+        }
         require(mtu in 576..1500) { "MTU must be 576..1500" }
-        val keepalive = wgKeepalive.trim().toIntOrNull() ?: 25
+        val keepalive = if (wgKeepalive.trim().isEmpty()) 25 else {
+            wgKeepalive.trim().toIntOrNull() ?: throw IllegalArgumentException("Keepalive must be a number (0..65535)")
+        }
         require(keepalive in 0..65535) { "Keepalive must be 0..65535" }
 
         val base = VpnProfile(
-            name = name.trim(),
+            name = cleanName,
             type = VpnType.WIREGUARD,
             wireGuard = WireGuardConfig(
                 privateKey = wgPrivKey.trim(),

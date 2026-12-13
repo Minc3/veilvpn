@@ -34,7 +34,7 @@ tunnel:
   egress_interface: ""
   # Prevent connected VPN clients from communicating with each other
   allow_peer_to_peer: false
-  # Block egress to host/LAN/cloud-metadata/loopback ranges by default
+  # Block egress to host/LAN/cloud-metadata/loopback/bogon ranges by default
   blocked_egress_cidrs:
     - "0.0.0.0/8"
     - "10.0.0.0/8"
@@ -42,7 +42,12 @@ tunnel:
     - "127.0.0.0/8"
     - "169.254.0.0/16"
     - "172.16.0.0/12"
+    - "192.0.0.0/24"
+    - "192.0.2.0/24"
     - "192.168.0.0/16"
+    - "198.18.0.0/15"
+    - "198.51.100.0/24"
+    - "203.0.113.0/24"
     - "224.0.0.0/4"
     - "240.0.0.0/4"
 

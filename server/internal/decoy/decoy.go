@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -19,7 +20,10 @@ import (
 	"time"
 )
 
-const maxDecoyBodyBytes = 4096
+const (
+	maxDecoyBodyBytes         = 4096
+	maxDecoyUpstreamRespBytes = 1 << 20 // 1 MiB
+)
 
 // Handler serves convincing normal HTTPS responses for any unauthenticated request
 // or active probe, never revealing the existence of the VeilTLS VPN endpoint.
@@ -103,6 +107,51 @@ func New(siteTitle, staticDir, upstreamURL, serverHeader, tokenHeader string) (*
 				TLSClientConfig: &tls.Config{
 					MinVersion: tls.VersionTLS12,
 				},
+			},
+			ModifyResponse: func(resp *http.Response) error {
+				// Strip upstream headers that could leak origin identity, weaken security headers, or duplicate ServeHTTP headers.
+				resp.Header.Del("Set-Cookie")
+				resp.Header.Del("Alt-Svc")
+				resp.Header.Del("X-Powered-By")
+				resp.Header.Del("Server")
+				resp.Header.Del("X-Content-Type-Options")
+				resp.Header.Del("X-Frame-Options")
+				resp.Header.Del("Referrer-Policy")
+				resp.Header.Del("Strict-Transport-Security")
+
+				// Allow Location ONLY if single-valued strict relative path (no scheme, host, userinfo, //, or /\).
+				locs := resp.Header.Values("Location")
+				if len(locs) > 0 {
+					safe := false
+					if len(locs) == 1 {
+						loc := locs[0]
+						if strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") && !strings.HasPrefix(loc, `/\`) {
+							if lu, lerr := url.Parse(loc); lerr == nil && lu.Scheme == "" && lu.Host == "" && lu.User == nil {
+								safe = true
+							}
+						}
+					}
+					if !safe {
+						resp.Header.Del("Location")
+					}
+				}
+
+				if resp.ContentLength > maxDecoyUpstreamRespBytes {
+					if resp.Body != nil {
+						_ = resp.Body.Close()
+					}
+					return errors.New("decoy upstream response exceeds size limit")
+				}
+				if resp.Body != nil {
+					if resp.ContentLength < 0 {
+						resp.Header.Del("Content-Length")
+					}
+					resp.Body = &limitedReadCloser{
+						Reader: io.LimitReader(resp.Body, maxDecoyUpstreamRespBytes),
+						Closer: resp.Body,
+					}
+				}
+				return nil
 			},
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
 				h.serveBuiltin(w, r)
@@ -281,6 +330,11 @@ var blockedDecoyPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b:1::/48"),
 	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("2001:db8::/32"),
+}
+
+type limitedReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 func isPublicUnicastIP(ip netip.Addr) bool {

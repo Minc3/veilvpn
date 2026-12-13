@@ -114,5 +114,60 @@ class WireGuardConfParserTest {
         assertThrows(IllegalArgumentException::class.java) {
             ProfileRepository.parseQrPayload("veiltls://v1/a/b:443?$validKeys")
         }
+        // Reject signed hex %-1, truncated %, NUL %00, duplicate keys, control chars in name, bad pin prefix
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileRepository.parseQrPayload("veiltls://v1/vpn%-1.example.com:443?$validKeys")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileRepository.parseQrPayload("veiltls://v1/vpn.example.com%2?$validKeys")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileRepository.parseQrPayload("veiltls://v1/vpn.example.com:443?$validKeys&pub=2J47rXlDfb7Z%2BENBgwT0YP8Fx%2F6B%2FkqVd6gEy5Nn%2F2Y%3D")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileRepository.parseQrPayload("veiltls://v1/vpn.example.com:443?$validKeys&name=bad%00name")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileRepository.parseQrPayload("veiltls://v1/vpn.example.com:443?$validKeys&pin=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D")
+        }
+    }
+
+    @Test
+    fun wireGuardConfWithoutDnsFailsClosedToVpnServerDns() {
+        val client = VeilTlsCrypto.generateKeyPair()
+        val server = VeilTlsCrypto.generateKeyPair()
+        val conf = """
+            [Interface]
+            PrivateKey = ${client.privateKeyBase64()}
+            Address = 10.6.0.2/24
+
+            [Peer]
+            PublicKey = ${server.publicKeyBase64()}
+            Endpoint = vpn.example.com:51820
+            AllowedIPs = 0.0.0.0/1, 128.0.0.0/1
+        """.trimIndent()
+        val profile = ProfileRepository.parseWireGuardConf("NoDNS", conf)
+        assertEquals(DnsRoutingMode.VPN_SERVER, profile.routing.dnsRoutingMode)
+        assertEquals("1.1.1.1", profile.wireGuard?.dns)
+    }
+
+    @Test
+    fun wireGuardSplitTunnelWithoutDnsUsesBypassVpn() {
+        val client = VeilTlsCrypto.generateKeyPair()
+        val server = VeilTlsCrypto.generateKeyPair()
+        val conf = """
+            [Interface]
+            PrivateKey = ${client.privateKeyBase64()}
+            Address = 10.6.0.2/24
+
+            [Peer]
+            PublicKey = ${server.publicKeyBase64()}
+            Endpoint = vpn.example.com:51820
+            AllowedIPs = 10.0.0.0/8
+        """.trimIndent()
+        val profile = ProfileRepository.parseWireGuardConf("SplitLAN", conf)
+        assertEquals(DnsRoutingMode.BYPASS_VPN, profile.routing.dnsRoutingMode)
+        assertEquals("", profile.wireGuard?.dns)
+        assertEquals(listOf("10.0.0.0/8"), profile.routing.includedCidrs)
     }
 }

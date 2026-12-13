@@ -22,7 +22,7 @@ func TestBuildURIAndTerminalRender(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	uri, err := BuildURI(ClientProfileParams{
+	uri, err := BuildURI(&ClientProfileParams{
 		Name:           "pixel-9",
 		Host:           "vpn.example.com",
 		Port:           443,

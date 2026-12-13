@@ -351,9 +351,21 @@ object VeilTlsCrypto {
         val cipher = ChaCha20Poly1305()
         cipher.init(false, AEADParameters(KeyParameter(key), AEAD_TAG_BITS, nonce12, aad))
         val out = ByteArray(cipher.getOutputSize(ciphertext.size))
-        val len = cipher.processBytes(ciphertext, 0, ciphertext.size, out, 0)
-        val finalLen = cipher.doFinal(out, len)
-        return out.copyOf(len + finalLen)
+        return try {
+            val len = cipher.processBytes(ciphertext, 0, ciphertext.size, out, 0)
+            val finalLen = cipher.doFinal(out, len)
+            val total = len + finalLen
+            if (total == out.size) {
+                out
+            } else {
+                val trimmed = out.copyOf(total)
+                out.fill(0)
+                trimmed
+            }
+        } catch (e: Exception) {
+            out.fill(0)
+            throw e
+        }
     }
 
     private fun isAllZero(bytes: ByteArray): Boolean {
@@ -435,7 +447,11 @@ class VeilTlsFrameConn(
 
             val nonce = ByteBuffer.allocate(12).putInt(0).putLong(sendCounter).array()
             val aad = ByteBuffer.allocate(10).putLong(sendCounter).putShort(ctLen.toShort()).array()
-            val ct = VeilTlsCrypto.chacha20Poly1305Seal(sendKeyCopy, nonce, pt, aad)
+            val ct = try {
+                VeilTlsCrypto.chacha20Poly1305Seal(sendKeyCopy, nonce, pt, aad)
+            } finally {
+                pt.fill(0)
+            }
 
             val wire = ByteArray(2 + ct.size)
             wire[0] = ((ctLen ushr 8) and 0xFF).toByte()
@@ -485,15 +501,19 @@ class VeilTlsFrameConn(
                 }
                 recvCounter++
 
-                if (pt.size < 2) throw IOException("Truncated frame plaintext")
-                val frameType = pt[0]
-                val padLen = pt[1].toInt() and 0xFF
-                if (padLen > VeilTlsCrypto.MAX_PADDING_LEN || 2 + padLen > pt.size) {
-                    throw IOException("Invalid frame padding length: $padLen")
+                try {
+                    if (pt.size < 2) throw IOException("Truncated frame plaintext")
+                    val frameType = pt[0]
+                    val padLen = pt[1].toInt() and 0xFF
+                    if (padLen > VeilTlsCrypto.MAX_PADDING_LEN || 2 + padLen > pt.size) {
+                        throw IOException("Invalid frame padding length: $padLen")
+                    }
+                    val payloadLen = pt.size - 2 - padLen
+                    val payload = pt.copyOfRange(2, 2 + payloadLen)
+                    return Frame(frameType, payload)
+                } finally {
+                    pt.fill(0)
                 }
-                val payloadLen = pt.size - 2 - padLen
-                val payload = pt.copyOfRange(2, 2 + payloadLen)
-                return Frame(frameType, payload)
             } catch (e: IOException) {
                 closed = true
                 throw e

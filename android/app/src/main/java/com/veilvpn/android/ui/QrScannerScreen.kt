@@ -82,6 +82,7 @@ import com.google.zxing.common.HybridBinarizer
 import com.veilvpn.android.data.ProfileRepository
 import com.veilvpn.android.model.VpnProfile
 import kotlinx.coroutines.delay
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -111,6 +112,7 @@ fun QrScannerScreen(
     var activeCamera by remember { mutableStateOf<Camera?>(null) }
     var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var boundAnalysis by remember { mutableStateOf<ImageAnalysis?>(null) }
+    var activeAnalyzer by remember { mutableStateOf<WireGuardQrAnalyzer?>(null) }
     var lastError by remember { mutableStateOf<String?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -229,9 +231,11 @@ fun QrScannerScreen(
                 handled.set(true)
                 activeCamera?.cameraControl?.enableTorch(false)
                 boundAnalysis?.clearAnalyzer()
+                activeAnalyzer?.clear()
                 boundProvider?.unbindAll()
                 activeCamera = null
                 boundAnalysis = null
+                activeAnalyzer = null
                 boundProvider = null
                 analysisExecutor.shutdown()
             }
@@ -279,7 +283,8 @@ fun QrScannerScreen(
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .build()
 
-                        val analyzer = WireGuardQrAnalyzer { rawQrText ->
+                        lateinit var analyzer: WireGuardQrAnalyzer
+                        analyzer = WireGuardQrAnalyzer { rawQrText ->
                             if (disposed.get() || handled.get()) return@WireGuardQrAnalyzer
                             val parsed = runCatching {
                                 require(rawQrText.length <= MAX_QR_PAYLOAD_CHARS) {
@@ -291,16 +296,19 @@ fun QrScannerScreen(
                                 if (disposed.get()) return@execute
                                 if (parsed.isSuccess) {
                                     if (handled.compareAndSet(false, true)) {
+                                        // Stop camera analysis and wipe frame buffers immediately on scan success
+                                        imageAnalysis.clearAnalyzer()
+                                        analyzer.clear()
                                         latestOnProfileScanned(parsed.getOrThrow())
                                     }
                                 } else {
-                                    val reason = parsed.exceptionOrNull()?.message?.take(120) ?: "invalid format"
-                                    lastError = "Not a valid WireGuard or VeilTLS QR ($reason)"
+                                    lastError = "Not a valid WireGuard or VeilTLS QR code"
                                 }
                             }
                         }
 
                         imageAnalysis.setAnalyzer(analysisExecutor, analyzer)
+                        activeAnalyzer = analyzer
 
                         try {
                             cameraProvider.unbindAll()
@@ -398,9 +406,18 @@ private class WireGuardQrAnalyzer(
         )
     }
 
+    private val bufLock = Any()
     private var rowBuffer = ByteArray(0)
-    private var lastDecodedText: String? = null
+    private var lastDecodedDigest: ByteArray? = null
     private var lastDecodedMs: Long = 0L
+
+    fun clear() {
+        synchronized(bufLock) {
+            rowBuffer.fill(0)
+            lastDecodedDigest?.fill(0)
+            lastDecodedDigest = null
+        }
+    }
 
     override fun analyze(image: ImageProxy) {
         try {
@@ -411,56 +428,73 @@ private class WireGuardQrAnalyzer(
             val pixelStride = plane.pixelStride
             val buffer = plane.buffer.duplicate()
 
-            val tightSize = width * height
-            if (rowBuffer.size < tightSize) {
-                rowBuffer = ByteArray(tightSize)
-            }
-
-            if (pixelStride == 1 && rowStride == width) {
-                buffer.rewind()
-                buffer.get(rowBuffer, 0, tightSize)
-            } else if (pixelStride == 1) {
-                for (row in 0 until height) {
-                    buffer.position(row * rowStride)
-                    buffer.get(rowBuffer, row * width, width)
+            val resultText = synchronized(bufLock) {
+                val tightSize = width * height
+                if (rowBuffer.size < tightSize) {
+                    rowBuffer.fill(0)
+                    rowBuffer = ByteArray(tightSize)
                 }
-            } else {
-                var dstIdx = 0
-                for (row in 0 until height) {
-                    val rowStart = row * rowStride
-                    for (col in 0 until width) {
-                        rowBuffer[dstIdx++] = buffer.get(rowStart + col * pixelStride)
+
+                if (pixelStride == 1 && rowStride == width) {
+                    buffer.rewind()
+                    buffer.get(rowBuffer, 0, tightSize)
+                } else if (pixelStride == 1) {
+                    for (row in 0 until height) {
+                        buffer.position(row * rowStride)
+                        buffer.get(rowBuffer, row * width, width)
+                    }
+                } else {
+                    var dstIdx = 0
+                    for (row in 0 until height) {
+                        val rowStart = row * rowStride
+                        for (col in 0 until width) {
+                            rowBuffer[dstIdx++] = buffer.get(rowStart + col * pixelStride)
+                        }
                     }
                 }
+
+                val crop = image.cropRect
+                val left = crop.left.coerceIn(0, width - 1)
+                val top = crop.top.coerceIn(0, height - 1)
+                val cropW = crop.width().coerceIn(1, width - left)
+                val cropH = crop.height().coerceIn(1, height - top)
+
+                val source = PlanarYUVLuminanceSource(
+                    rowBuffer,
+                    width,
+                    height,
+                    left,
+                    top,
+                    cropW,
+                    cropH,
+                    false
+                )
+
+                try {
+                    (tryDecode(BinaryBitmap(HybridBinarizer(source)))
+                        ?: tryDecode(BinaryBitmap(GlobalHistogramBinarizer(source))))?.text
+                } finally {
+                    // Wipe raw grayscale frame bytes immediately so images of private-key QR codes do not linger in RAM
+                    rowBuffer.fill(0)
+                }
             }
 
-            val crop = image.cropRect
-            val left = crop.left.coerceIn(0, width - 1)
-            val top = crop.top.coerceIn(0, height - 1)
-            val cropW = crop.width().coerceIn(1, width - left)
-            val cropH = crop.height().coerceIn(1, height - top)
-
-            val source = PlanarYUVLuminanceSource(
-                rowBuffer,
-                width,
-                height,
-                left,
-                top,
-                cropW,
-                cropH,
-                false
-            )
-
-            val result = tryDecode(BinaryBitmap(HybridBinarizer(source)))
-                ?: tryDecode(BinaryBitmap(GlobalHistogramBinarizer(source)))
-
-            val text = result?.text
-            if (!text.isNullOrBlank()) {
+            if (!resultText.isNullOrBlank()) {
+                val digest = MessageDigest.getInstance("SHA-256").digest(resultText.toByteArray(Charsets.UTF_8))
                 val now = System.currentTimeMillis()
-                if (text != lastDecodedText || now - lastDecodedMs > 1500L) {
-                    lastDecodedText = text
-                    lastDecodedMs = now
-                    onQrDecoded(text)
+                val shouldDispatch = synchronized(bufLock) {
+                    val prev = lastDecodedDigest
+                    if (prev == null || !MessageDigest.isEqual(prev, digest) || now - lastDecodedMs > 1500L) {
+                        prev?.fill(0)
+                        lastDecodedDigest = digest
+                        lastDecodedMs = now
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldDispatch) {
+                    onQrDecoded(resultText)
                 }
             }
         } catch (_: Exception) {

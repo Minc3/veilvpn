@@ -15,9 +15,12 @@ fi
 mkdir -p "$OUT_DIR"
 chmod 700 "$OUT_DIR"
 
-SAN="DNS:${DOMAIN}"
 if [[ "$DOMAIN" == "localhost" ]]; then
   SAN="DNS:localhost,IP:127.0.0.1"
+elif [[ "$DOMAIN" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+  SAN="IP:${DOMAIN}"
+else
+  SAN="DNS:${DOMAIN}"
 fi
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
@@ -25,6 +28,9 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
   -out "$OUT_DIR/fullchain.pem" \
   -days 365 -nodes \
   -subj "/CN=${DOMAIN}" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=serverAuth" \
   -addext "subjectAltName=${SAN}"
 
 chmod 600 "$OUT_DIR/privkey.pem"

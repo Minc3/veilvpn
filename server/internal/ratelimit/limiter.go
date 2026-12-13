@@ -119,6 +119,7 @@ func (l *IPLimiter) Allow(ip netip.Addr, now time.Time) bool {
 }
 
 // Peek returns true if ip currently has at least one token available without consuming it.
+// When denied (actively throttled), refreshes LRU recency so throttled IPs are not evicted first.
 func (l *IPLimiter) Peek(ip netip.Addr, now time.Time) bool {
 	key := NormalizeKey(ip)
 	if !key.IsValid() {
@@ -138,7 +139,12 @@ func (l *IPLimiter) Peek(ip netip.Addr, now time.Time) bool {
 			tokens = l.burst
 		}
 	}
-	return tokens >= 1.0
+	if tokens < 1.0 {
+		b.lastSeen = now
+		l.lru.MoveToBack(elem)
+		return false
+	}
+	return true
 }
 
 func (l *IPLimiter) evictStaleLocked(now time.Time) {

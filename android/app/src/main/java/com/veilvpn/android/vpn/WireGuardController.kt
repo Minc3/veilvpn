@@ -111,13 +111,24 @@ class WireGuardController(private val context: Context) {
             peerBuilder.setPersistentKeepalive(wg.persistentKeepalive)
         }
 
-        // Apply computed IPv4 split routes as WireGuard AllowedIPs
+        // Apply computed IPv4 split routes as WireGuard AllowedIPs.
+        // When full-tunneling with BYPASS_VPN on an IPv6-DNS network, split any 0.0.0.0/0 route into
+        // 0.0.0.0/1 + 128.0.0.0/1 so GoBackend does not treat mask==0 as a single-peer kill-switch
+        // that omits allowFamily(AF_INET6) and blackholes underlying IPv6 DNS resolvers.
+        val needsIpv6Bypass = routingPlan.isFullTunnel && routingPlan.bypassIpv6Dns.isNotEmpty()
         for (cidr in routingPlan.routes) {
-            peerBuilder.addAllowedIp(InetNetwork.parse(cidr.toString()))
+            if (needsIpv6Bypass && cidr.prefixLength == 0) {
+                val (left, right) = cidr.split()
+                peerBuilder.addAllowedIp(InetNetwork.parse(left.toString()))
+                peerBuilder.addAllowedIp(InetNetwork.parse(right.toString()))
+            } else {
+                peerBuilder.addAllowedIp(InetNetwork.parse(cidr.toString()))
+            }
         }
         // Prevent IPv6 cleartext leaks on dual-stack networks during full-tunneling:
-        // route ::/0 over the tunnel (using a ULA placeholder address if the WireGuard profile is IPv4-only).
-        if (routingPlan.isFullTunnel) {
+        // route ::/0 over the tunnel (using a ULA placeholder if IPv4-only), unless BYPASS_VPN
+        // needs underlying IPv6 DNS resolvers to stay reachable outside the tunnel.
+        if (routingPlan.isFullTunnel && routingPlan.bypassIpv6Dns.isEmpty()) {
             if (!hasIPv6Address) {
                 ifaceBuilder.addAddress(InetNetwork.parse("fd88::2/128"))
             }

@@ -305,4 +305,57 @@ func TestReplayCachePerPeerFailClosed(t *testing.T) {
 	if rc.CheckAndAdd(peerA, nonceA, now.Add(5*time.Second)) {
 		t.Fatal("Peer A's unexpired nonce must NOT have been evicted by Peer B")
 	}
+
+	// Regression test: when peerA already has an empty bucket in r.peers AND total >= maxGlobal
+	// triggers evictAllExpiredLocked (which deletes empty buckets from r.peers), adding a fresh nonce
+	// for peerA must re-attach peerA's bucket so immediate replay is still rejected!
+	rcSmall := NewReplayCache(10*time.Second, 2)
+	var n1, n2, n3, n4 [NonceSize]byte
+	n1[0], n2[0], n3[0], n4[0] = 1, 2, 3, 4
+	if !rcSmall.CheckAndAdd(peerA, n1, now) {
+		t.Fatal("expected initial peerA entry to succeed")
+	}
+	// Advance past n1's TTL; peerA's n1 expires when peerA checks again (or let peerB fill maxGlobal=2 first)
+	t1 := now.Add(5 * time.Second)
+	if !rcSmall.CheckAndAdd(peerB, n2, t1) {
+		t.Fatal("expected peerB n2 to succeed")
+	}
+	// At t=11s, n1 is expired and n2 is still valid (expires at 15s).
+	// peerB adds n3 -> triggers evictAllExpiredLocked (reclaiming n1 and deleting peerA), total becomes 2 (n2, n3).
+	t2 := now.Add(11 * time.Second)
+	if !rcSmall.CheckAndAdd(peerB, n3, t2) {
+		t.Fatal("expected peerB n3 to succeed")
+	}
+	// Now make peerA exist with an empty bucket while total == maxGlobal (2):
+	// First expire n2 (t=16s), add peerA n1 (total=2: n3, n1), then at t=27s both n3 and n1 are expired.
+	t3 := now.Add(16 * time.Second)
+	if !rcSmall.CheckAndAdd(peerA, n1, t3) {
+		t.Fatal("expected peerA n1 at t3 to succeed")
+	}
+	t4 := now.Add(22 * time.Second) // n3 expired (expires at 21s), n1 expires at 26s
+	if !rcSmall.CheckAndAdd(peerB, n4, t4) {
+		t.Fatal("expected peerB n4 at t4 to succeed")
+	}
+	// Now total == 2 (peerA: n1 exp 26s, peerB: n4 exp 32s). At t=27s peerA calls CheckAndAdd with n1:
+	// n1 is expired -> peerA bucket empties, total becomes 1. Add another peerB entry? No, test with maxGlobal=1!
+	rcOne := NewReplayCache(10*time.Second, 1)
+	if !rcOne.CheckAndAdd(peerA, n1, now) {
+		t.Fatal("expected rcOne peerA n1")
+	}
+	// At t=11s, n1 expires in evictExpiredBucketLocked (total=0), then peerA adds n2 (total=1).
+	// Even better: peerA has 0 entries left AND peerB has 1 entry (total=1 == maxGlobal) when peerA calls CheckAndAdd:
+	if !rcOne.CheckAndAdd(peerB, n2, now.Add(11*time.Second)) {
+		t.Fatal("expected rcOne peerB n2")
+	}
+	// At t=22s, peerA calls CheckAndAdd(n3) while peerB's n2 is expired -> total==1==maxGlobal triggers evictAllExpiredLocked.
+	later := now.Add(22 * time.Second)
+	if !rcOne.CheckAndAdd(peerA, n3, later) {
+		t.Fatal("expected fresh nonce after global eviction to succeed")
+	}
+	if rcOne.CheckAndAdd(peerA, n3, later.Add(1*time.Second)) {
+		t.Fatal("regression: replay of just-added nonce after global eviction MUST be rejected")
+	}
+	if rcOne.Size() != 1 {
+		t.Fatalf("expected replay cache size 1, got %d", rcOne.Size())
+	}
 }

@@ -85,6 +85,8 @@ func (r *ReplayCache) CheckAndAdd(peer Key, nonce [NonceSize]byte, now time.Time
 		if r.total >= r.maxGlobal {
 			return false
 		}
+		// evictAllExpiredLocked may have deleted peer's bucket if it became empty; refresh lookup.
+		b, exists = r.peers[peer]
 	}
 
 	if !exists {

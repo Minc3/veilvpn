@@ -55,4 +55,40 @@ peers:
 	if _, err := Parse([]byte(typoYAML)); err == nil {
 		t.Fatal("expected error on unknown yaml field")
 	}
+
+	// Explicit max_padding: 0 must be preserved (not overwritten to default 48)
+	zeroPadYAML := fmt.Sprintf(`
+tls:
+  cert_file: "/etc/veiltls/certs/fullchain.pem"
+  key_file: "/etc/veiltls/certs/privkey.pem"
+protocol:
+  server_private_key: %q
+  max_padding: 0
+peers:
+  - name: "phone"
+    public_key: %q
+    assigned_ip: "10.88.0.2"
+`, sPriv.String(), cPub.String())
+	zeroParsed, err := Parse([]byte(zeroPadYAML))
+	if err != nil {
+		t.Fatalf("zero max_padding config failed: %v", err)
+	}
+	if zeroParsed.MaxPadding != 0 {
+		t.Fatalf("expected MaxPadding == 0, got %d", zeroParsed.MaxPadding)
+	}
+
+	// AllowEmptyPeers works for provisioning bootstrap, rejected for serving
+	noPeersYAML := fmt.Sprintf(`
+tls:
+  cert_file: "/etc/veiltls/certs/fullchain.pem"
+  key_file: "/etc/veiltls/certs/privkey.pem"
+protocol:
+  server_private_key: %q
+`, sPriv.String())
+	if _, err := Parse([]byte(noPeersYAML)); err == nil {
+		t.Fatal("expected Parse() to reject empty peers for serving")
+	}
+	if _, err := ParseWithOptions([]byte(noPeersYAML), LoadOptions{AllowEmptyPeers: true}); err != nil {
+		t.Fatalf("expected ParseWithOptions(AllowEmptyPeers) to succeed, got %v", err)
+	}
 }

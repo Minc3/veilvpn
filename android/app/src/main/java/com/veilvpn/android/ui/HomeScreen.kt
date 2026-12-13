@@ -198,9 +198,12 @@ fun HomeScreen(
                 items(profiles, key = { it.id }) { profile ->
                     val isActive = tunnelState.activeProfileId == profile.id &&
                         (tunnelState.status == ConnectionStatus.CONNECTED || tunnelState.status == ConnectionStatus.CONNECTING)
+                    val isPaused = tunnelState.activeProfileId == profile.id &&
+                        tunnelState.status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI
                     ProfileCard(
                         profile = profile,
                         isActive = isActive,
+                        isPaused = isPaused,
                         onToggle = {
                             if (isActive) onDisconnect() else onConnect(profile)
                         },
@@ -244,6 +247,7 @@ private fun StatusCard(state: TunnelState, onDisconnect: () -> Unit) {
     val (statusLabel, accentColor) = when (state.status) {
         ConnectionStatus.CONNECTED -> "Connected" to Color(0xFF22C55E)
         ConnectionStatus.CONNECTING -> "Connecting…" to Color(0xFFF59E0B)
+        ConnectionStatus.PAUSED_ON_TRUSTED_WIFI -> "Paused on Trusted Wi-Fi" to Color(0xFF0EA5E9)
         ConnectionStatus.ERROR -> "Error" to MaterialTheme.colorScheme.error
         ConnectionStatus.DISCONNECTED -> "Disconnected" to MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -258,7 +262,10 @@ private fun StatusCard(state: TunnelState, onDisconnect: () -> Unit) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(
                         imageVector = Icons.Default.Shield,
                         contentDescription = null,
@@ -273,21 +280,38 @@ private fun StatusCard(state: TunnelState, onDisconnect: () -> Unit) {
                             fontWeight = FontWeight.Bold,
                             color = accentColor
                         )
+                        val subtitle = when (state.status) {
+                            ConnectionStatus.PAUSED_ON_TRUSTED_WIFI ->
+                                "${state.activeProfileName ?: "VPN"} paused on ${state.pausedSsid ?: "trusted Wi-Fi"} — will auto-reconnect when disconnected"
+                            else ->
+                                state.activeProfileName ?: "Select a WireGuard or HTTPS/443 profile below"
+                        }
                         Text(
-                            text = state.activeProfileName ?: "Select a WireGuard or HTTPS/443 profile below",
+                            text = subtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                if (state.status == ConnectionStatus.CONNECTED || state.status == ConnectionStatus.CONNECTING) {
+                if (state.status == ConnectionStatus.CONNECTED ||
+                    state.status == ConnectionStatus.CONNECTING ||
+                    state.status == ConnectionStatus.PAUSED_ON_TRUSTED_WIFI ||
+                    (state.status == ConnectionStatus.ERROR && state.activeProfileId != null)
+                ) {
+                    Spacer(Modifier.width(8.dp))
                     Button(
                         onClick = onDisconnect,
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                     ) {
                         Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Stop")
+                        Text(
+                            when (state.status) {
+                                ConnectionStatus.PAUSED_ON_TRUSTED_WIFI -> "Turn Off"
+                                ConnectionStatus.ERROR -> "Stop"
+                                else -> "Stop"
+                            }
+                        )
                     }
                 }
             }
@@ -349,6 +373,7 @@ private fun StatusCard(state: TunnelState, onDisconnect: () -> Unit) {
 private fun ProfileCard(
     profile: VpnProfile,
     isActive: Boolean,
+    isPaused: Boolean,
     onToggle: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
@@ -400,7 +425,13 @@ private fun ProfileCard(
                         Icon(Icons.Default.Delete, contentDescription = "Delete")
                     }
                     Button(onClick = onToggle) {
-                        Text(if (isActive) "Disconnect" else "Connect")
+                        Text(
+                            when {
+                                isActive -> "Disconnect"
+                                isPaused -> "Resume Now"
+                                else -> "Connect"
+                            }
+                        )
                     }
                 }
             }
@@ -418,6 +449,12 @@ private fun ProfileCard(
                 AssistChip(onClick = onEdit, label = { Text(appSummary) })
                 AssistChip(onClick = onEdit, label = { Text(ipSummary) })
                 AssistChip(onClick = onEdit, label = { Text(dnsSummary) })
+                val trustedRules = profile.routing.autoDisableSsids + profile.routing.autoDisableSubnets
+                if (trustedRules.isNotEmpty()) {
+                    val preview = trustedRules.take(2).joinToString(", ") +
+                        if (trustedRules.size > 2) " +${trustedRules.size - 2}" else ""
+                    AssistChip(onClick = onEdit, label = { Text("Auto-Pause: $preview") })
+                }
             }
         }
     }

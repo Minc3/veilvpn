@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: veilvpn/veiltls-server:1.2.0
+    image: veilvpn/veiltls-server:1.3.0
     container_name: veiltls-server
     restart: unless-stopped
     ports:

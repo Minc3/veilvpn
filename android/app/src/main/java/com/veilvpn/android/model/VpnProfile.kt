@@ -36,7 +36,11 @@ data class RoutingConfig(
     val includedCidrs: List<String> = listOf("0.0.0.0/0"),
     val excludedCidrs: List<String> = emptyList(),
     val dnsRoutingMode: DnsRoutingMode = DnsRoutingMode.VPN_SERVER,
-    val customDnsServers: List<String> = listOf("1.1.1.1", "9.9.9.9")
+    val customDnsServers: List<String> = listOf("1.1.1.1", "9.9.9.9"),
+    /** Trusted Wi-Fi SSID names on which the VPN automatically pauses and auto-resumes when disconnected. */
+    val autoDisableSsids: List<String> = emptyList(),
+    /** Trusted local Wi-Fi IPv4 CIDRs/subnets (e.g. 192.168.1.0/24) on which the VPN auto-pauses (no Location permission needed). */
+    val autoDisableSubnets: List<String> = emptyList()
 )
 
 @Serializable
@@ -81,6 +85,7 @@ enum class ConnectionStatus {
     DISCONNECTED,
     CONNECTING,
     CONNECTED,
+    PAUSED_ON_TRUSTED_WIFI,
     ERROR
 }
 
@@ -96,6 +101,7 @@ data class TunnelState(
     val activeVpnType: VpnType? = null,
     val assignedIp: String? = null,
     val activeDnsSummary: String? = null,
+    val pausedSsid: String? = null,
     val stats: TrafficStats = TrafficStats(),
     val errorMessage: String? = null,
     val connectedSinceMs: Long? = null

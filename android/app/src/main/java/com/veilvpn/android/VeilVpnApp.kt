@@ -14,6 +14,6 @@ class VeilVpnApp : Application() {
     override fun onCreate() {
         super.onCreate()
         repository = ProfileRepository(this)
-        vpnManager = VpnManager(this)
+        vpnManager = VpnManager(this) { id -> repository.getById(id) }
     }
 }

@@ -27,11 +27,12 @@ import (
 )
 
 const (
-	wsGUID               = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	sessionSendQueueSize = 256
-	maxConsecutiveBadPkt = 64
+	wsGUID                = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	sessionSendQueueSize  = 256
+	maxConsecutiveBadPkt  = 64
+	maxKeepAliveReqsPerConn = 32
 	// RawURLEncoding length of 137-byte ClientTokenRawSize = ceil(137 * 4 / 3) = 183
-	expectedTokenB64Len  = 183
+	expectedTokenB64Len   = 183
 )
 
 type connTrackerKey struct{}
@@ -242,6 +243,22 @@ func (s *Server) Shutdown() {
 }
 
 func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
+	// Cap requests per persistent HTTP/1.1 keep-alive connection so attackers cannot
+	// bypass Accept()-level rate limiting with unlimited requests over a single TLS socket.
+	if tr, ok := r.Context().Value(connTrackerKey{}).(*trackedConn); ok && tr != nil {
+		if tr.reqCount.Add(1) >= maxKeepAliveReqsPerConn {
+			w.Header().Set("Connection", "close")
+		}
+	}
+
+	// Uniformly set Connection: close on ANY request carrying Upgrade / Connection: upgrade
+	// BEFORE checking r.URL.Path so censors cannot probe/fingerprint the covert upgrade_path.
+	// Valid VeilTLS handshakes call Hijack() and bypass ResponseWriter headers completely.
+	hasUpgrade := r.Header.Get("Upgrade") != "" || headerContainsToken(r.Header.Get("Connection"), "upgrade")
+	if hasUpgrade {
+		w.Header().Set("Connection", "close")
+	}
+
 	// Fast decoy path for anything not matching our covert upgrade signature.
 	if r.Method != http.MethodGet ||
 		r.URL.Path != s.cfg.Raw.Protocol.UpgradePath ||
@@ -297,6 +314,7 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		if !s.authLimit.Allow(remoteIP, now) {
 			s.logger.Debug("auth probe throttled", "remote_ip", remoteIP.String())
 		}
+		w.Header().Set("Connection", "close")
 		s.decoy.ServeHTTP(w, r)
 		return
 	}
@@ -357,7 +375,7 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Tighten incoming ciphertext cap to MTU + max padding + framing overhead.
 	maxRecvCipher := s.cfg.Raw.Tunnel.MTU + crypto.MaxPaddingLen + crypto.MinCiphertextLen
-	frameConn, err := crypto.NewFrameConnWithLimit(stream, keys.S2CKey, keys.C2SKey, s.cfg.Raw.Protocol.MaxPadding, maxRecvCipher)
+	frameConn, err := crypto.NewFrameConnWithLimit(stream, keys.S2CKey, keys.C2SKey, s.cfg.MaxPadding, maxRecvCipher)
 	if err != nil {
 		_ = rawConn.Close()
 		return
@@ -682,6 +700,7 @@ type trackedConn struct {
 	remoteIP    netip.Addr
 	tracker     *ratelimit.ConnTracker
 	releaseOnce sync.Once
+	reqCount    atomic.Int32
 }
 
 func (t *trackedConn) ReleaseSlot() {

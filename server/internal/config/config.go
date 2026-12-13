@@ -1,12 +1,15 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Minc3/veilvpn/server/internal/crypto"
 	"gopkg.in/yaml.v3"
@@ -31,13 +34,13 @@ type TLSConfig struct {
 
 type ProtocolConfig struct {
 	ServerPrivateKey string        `yaml:"server_private_key"`
-	UpgradePath      string        `yaml:"upgrade_path"`
-	TokenHeader      string        `yaml:"token_header"`
-	ResponseHeader   string        `yaml:"response_header"`
-	MaxClockSkew     time.Duration `yaml:"max_clock_skew"`
-	MaxPadding       int           `yaml:"max_padding"`
+	UpgradePath       string        `yaml:"upgrade_path"`
+	TokenHeader       string        `yaml:"token_header"`
+	ResponseHeader    string        `yaml:"response_header"`
+	MaxClockSkew      time.Duration `yaml:"max_clock_skew"`
+	MaxPadding        *int          `yaml:"max_padding"`
 	KeepaliveInterval time.Duration `yaml:"keepalive_interval"`
-	IdleTimeout      time.Duration `yaml:"idle_timeout"`
+	IdleTimeout       time.Duration `yaml:"idle_timeout"`
 }
 
 type TunnelSettings struct {
@@ -86,14 +89,20 @@ type PeerConfig struct {
 
 // ParsedConfig holds validated, strongly-typed configuration ready for runtime.
 type ParsedConfig struct {
-	Raw              Config
-	ServerPriv       crypto.Key
-	ServerPub        crypto.Key
-	ServerPrefix     netip.Prefix
-	DNSAddr          netip.Addr
-	BlockedCIDRs     []netip.Prefix
-	PeersByPub       map[crypto.Key]*ParsedPeer
-	PeersByIP        map[netip.Addr]*ParsedPeer
+	Raw          Config
+	ServerPriv   crypto.Key
+	ServerPub    crypto.Key
+	MaxPadding   int
+	ServerPrefix netip.Prefix
+	DNSAddr      netip.Addr
+	BlockedCIDRs []netip.Prefix
+	PeersByPub   map[crypto.Key]*ParsedPeer
+	PeersByIP    map[netip.Addr]*ParsedPeer
+}
+
+// LoadOptions tunes config validation for serving vs peer provisioning.
+type LoadOptions struct {
+	AllowEmptyPeers bool
 }
 
 type ParsedPeer struct {
@@ -121,25 +130,38 @@ var DefaultBlockedEgressCIDRs = []string{
 	"240.0.0.0/4",
 }
 
-// Load reads and strictly validates a YAML config file.
+// Load reads and strictly validates a YAML config file for serving (requires >= 1 peer).
 func Load(path string) (*ParsedConfig, error) {
+	return LoadWithOptions(path, LoadOptions{})
+}
+
+// LoadWithOptions reads and validates a YAML config file with the given options,
+// scrubbing raw YAML bytes from memory on return.
+func LoadWithOptions(path string, opts LoadOptions) (*ParsedConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
-	return Parse(data)
+	defer crypto.ZeroBytes(data)
+	return ParseWithOptions(data, opts)
 }
 
-// Parse unmarshals and validates YAML bytes.
+// Parse unmarshals and validates YAML bytes for serving.
 func Parse(data []byte) (*ParsedConfig, error) {
+	return ParseWithOptions(data, LoadOptions{})
+}
+
+// ParseWithOptions unmarshals and validates YAML bytes with options, reading directly
+// from data without creating an un-scrubbable immutable string copy of secret keys.
+func ParseWithOptions(data []byte, opts LoadOptions) (*ParsedConfig, error) {
 	var cfg Config
-	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse yaml config: %w", err)
 	}
 	applyDefaults(&cfg)
-	return Validate(cfg)
+	return ValidateWithOptions(cfg, opts)
 }
 
 func applyDefaults(cfg *Config) {
@@ -158,8 +180,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Protocol.MaxClockSkew == 0 {
 		cfg.Protocol.MaxClockSkew = 60 * time.Second
 	}
-	if cfg.Protocol.MaxPadding == 0 {
-		cfg.Protocol.MaxPadding = 48
+	if cfg.Protocol.MaxPadding == nil {
+		defPad := 48
+		cfg.Protocol.MaxPadding = &defPad
 	}
 	if cfg.Protocol.KeepaliveInterval == 0 {
 		cfg.Protocol.KeepaliveInterval = 25 * time.Second
@@ -230,12 +253,32 @@ func applyDefaults(cfg *Config) {
 	}
 }
 
-// Validate checks all fields and converts them into a ParsedConfig.
+// Validate checks all fields for serving (requires >= 1 peer).
 func Validate(cfg Config) (*ParsedConfig, error) {
+	return ValidateWithOptions(cfg, LoadOptions{})
+}
+
+// ValidateWithOptions checks all fields and converts them into a ParsedConfig,
+// scrubbing parsed secrets on any error path.
+func ValidateWithOptions(cfg Config, opts LoadOptions) (parsed *ParsedConfig, retErr error) {
+	var serverPriv crypto.Key
+	peersByPub := make(map[crypto.Key]*ParsedPeer, len(cfg.Peers))
+	peersByIP := make(map[netip.Addr]*ParsedPeer, len(cfg.Peers))
+
+	defer func() {
+		if retErr != nil {
+			serverPriv.Zero()
+			for _, p := range peersByPub {
+				p.PSK.Zero()
+			}
+		}
+	}()
+
 	if cfg.TLS.CertFile == "" || cfg.TLS.KeyFile == "" {
 		return nil, errors.New("tls.cert_file and tls.key_file are required")
 	}
-	serverPriv, err := crypto.ParseKey(cfg.Protocol.ServerPrivateKey)
+	var err error
+	serverPriv, err = crypto.ParseKey(cfg.Protocol.ServerPrivateKey)
 	if err != nil {
 		return nil, fmt.Errorf("protocol.server_private_key: %w", err)
 	}
@@ -243,8 +286,10 @@ func Validate(cfg Config) (*ParsedConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive server public key: %w", err)
 	}
-	if !strings.HasPrefix(cfg.Protocol.UpgradePath, "/") || strings.ContainsAny(cfg.Protocol.UpgradePath, " \t\r\n") {
-		return nil, errors.New("protocol.upgrade_path must start with '/' and contain no whitespace or control characters")
+	if !strings.HasPrefix(cfg.Protocol.UpgradePath, "/") ||
+		!isPrintableASCII(cfg.Protocol.UpgradePath) ||
+		strings.ContainsAny(cfg.Protocol.UpgradePath, "?#") {
+		return nil, errors.New("protocol.upgrade_path must start with '/', be printable ASCII, and contain no '?', '#', whitespace, or control characters")
 	}
 	if !isValidHeaderName(cfg.Protocol.TokenHeader) {
 		return nil, fmt.Errorf("protocol.token_header %q is not a valid HTTP header name", cfg.Protocol.TokenHeader)
@@ -252,10 +297,17 @@ func Validate(cfg Config) (*ParsedConfig, error) {
 	if !isValidHeaderName(cfg.Protocol.ResponseHeader) {
 		return nil, fmt.Errorf("protocol.response_header %q is not a valid HTTP header name", cfg.Protocol.ResponseHeader)
 	}
+	if !isPrintableHeaderValue(cfg.Decoy.ServerHeader) {
+		return nil, errors.New("decoy.server_header must contain only printable ASCII characters")
+	}
 	if cfg.Protocol.MaxClockSkew < 5*time.Second || cfg.Protocol.MaxClockSkew > 5*time.Minute {
 		return nil, errors.New("protocol.max_clock_skew must be between 5s and 5m")
 	}
-	if cfg.Protocol.MaxPadding < 0 || cfg.Protocol.MaxPadding > crypto.MaxPaddingLen {
+	maxPad := 48
+	if cfg.Protocol.MaxPadding != nil {
+		maxPad = *cfg.Protocol.MaxPadding
+	}
+	if maxPad < 0 || maxPad > crypto.MaxPaddingLen {
 		return nil, fmt.Errorf("protocol.max_padding must be 0..%d", crypto.MaxPaddingLen)
 	}
 	if cfg.Protocol.IdleTimeout < 15*time.Second {
@@ -303,12 +355,10 @@ func Validate(cfg Config) (*ParsedConfig, error) {
 		blocked = append(blocked, p.Masked())
 	}
 
-	if len(cfg.Peers) == 0 {
+	if len(cfg.Peers) == 0 && !opts.AllowEmptyPeers {
 		return nil, errors.New("at least one authorized peer must be configured")
 	}
 
-	peersByPub := make(map[crypto.Key]*ParsedPeer, len(cfg.Peers))
-	peersByIP := make(map[netip.Addr]*ParsedPeer, len(cfg.Peers))
 	netPrefix := serverPrefix.Masked()
 
 	for i, p := range cfg.Peers {
@@ -352,14 +402,17 @@ func Validate(cfg Config) (*ParsedConfig, error) {
 		if name == "" {
 			name = fmt.Sprintf("peer-%d", i+1)
 		}
-		parsed := &ParsedPeer{
+		if !IsValidDisplayName(name) {
+			return nil, fmt.Errorf("peers[%d]: invalid peer name (must be valid printable UTF-8 <= 64 chars with no control/BiDi characters)", i)
+		}
+		parsedPeer := &ParsedPeer{
 			Name:       name,
 			PublicKey:  pub,
 			PSK:        psk,
 			AssignedIP: ip,
 		}
-		peersByPub[pub] = parsed
-		peersByIP[ip] = parsed
+		peersByPub[pub] = parsedPeer
+		peersByIP[ip] = parsedPeer
 	}
 
 	// Scrub raw plaintext secret strings so they do not linger in cfg.Raw on heap
@@ -372,6 +425,7 @@ func Validate(cfg Config) (*ParsedConfig, error) {
 		Raw:          cfg,
 		ServerPriv:   serverPriv,
 		ServerPub:    serverPub,
+		MaxPadding:   maxPad,
 		ServerPrefix: serverPrefix,
 		DNSAddr:      dnsAddr,
 		BlockedCIDRs: blocked,
@@ -406,4 +460,47 @@ func isValidHeaderName(name string) bool {
 		}
 	}
 	return true
+}
+
+func isPrintableASCII(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func isPrintableHeaderValue(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidDisplayName validates that s is valid UTF-8, 1..64 runes, with no control or BiDi override runes.
+func IsValidDisplayName(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	count := 0
+	for _, r := range s {
+		count++
+		if count > 64 {
+			return false
+		}
+		if unicode.IsControl(r) || r == '\u200e' || r == '\u200f' ||
+			(r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+			return false
+		}
+	}
+	return count > 0
 }

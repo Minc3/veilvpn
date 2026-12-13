@@ -52,13 +52,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     fun saveProfile(profile: VpnProfile) {
         viewModelScope.launch(Dispatchers.IO) {
             app.repository.upsert(profile)
+            app.vpnManager.onProfileUpdated(profile)
         }
     }
 
     fun deleteProfile(profileId: String) {
-        if (tunnelState.value.activeProfileId == profileId) {
-            app.vpnManager.disconnect()
-        }
+        app.vpnManager.onProfileDeleted(profileId)
         viewModelScope.launch(Dispatchers.IO) {
             app.repository.delete(profileId)
         }
@@ -78,5 +77,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnect() {
         app.vpnManager.disconnect()
+    }
+
+    override fun onCleared() {
+        _editorTarget.value = EditorTarget.None
+        pendingProfileToConnect = null
+        super.onCleared()
     }
 }

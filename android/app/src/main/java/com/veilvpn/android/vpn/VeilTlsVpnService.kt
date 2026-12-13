@@ -6,9 +6,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.veilvpn.android.MainActivity
@@ -24,8 +26,10 @@ import com.veilvpn.android.model.VpnType
 import com.veilvpn.android.routing.IPv4Cidr
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /**
@@ -50,6 +54,9 @@ class VeilTlsVpnService : VpnService() {
         @Volatile
         var ioFailure: Throwable? = null
 
+        val inFlightSocket = AtomicReference<Socket?>(null)
+        val tunInputStream = AtomicReference<FileInputStream?>(null)
+
         @Volatile
         var tunInterface: ParcelFileDescriptor? = null
 
@@ -59,11 +66,13 @@ class VeilTlsVpnService : VpnService() {
         @Volatile
         var workerThread: Thread? = null
 
-        /** Safe to call from main thread: never writes to the network socket or blocks on frame locks. */
+        /** Safe to call from main thread: immediately closes in-flight connect sockets and TUN stream without blocking. */
         fun signalStop() {
             stopRequested.set(true)
             running.set(false)
             tunnel?.closeSocket()
+            inFlightSocket.getAndSet(null)?.let { runCatching { it.close() } }
+            tunInputStream.getAndSet(null)?.let { runCatching { it.close() } }
             tunInterface?.let { runCatching { it.close() } }
             workerThread?.interrupt()
         }
@@ -174,8 +183,19 @@ class VeilTlsVpnService : VpnService() {
 
             try {
                 // 1. Connect TLS 1.3 + complete VeilTLS v1 key-authenticated handshake
-                established = VeilTlsClient.connect(veilCfg) { sock -> protect(sock) }
+                // Register each created socket on session.inFlightSocket so signalStop() aborts slow connects immediately.
+                established = VeilTlsClient.connect(
+                    cfg = veilCfg,
+                    protectSocket = { sock -> protect(sock) },
+                    onSocketCreated = { sock ->
+                        session.inFlightSocket.set(sock)
+                        if (!session.running.get()) {
+                            runCatching { sock.close() }
+                        }
+                    }
+                )
                 session.tunnel = established
+                session.inFlightSocket.set(null)
 
                 if (!session.running.get() || !isCurrentSession(seq) || !app.vpnManager.isOwner(ownerToken)) {
                     return@thread
@@ -212,9 +232,26 @@ class VeilTlsVpnService : VpnService() {
 
                 // Prevent IPv6 cleartext leaks on dual-stack networks when full-tunneling:
                 // route ::/0 into TUN where uplinkThread drops non-IPv4 packets, forcing IPv4 fallback over VPN.
+                // When BYPASS_VPN is active and underlying IPv6 DNS servers exist, exclude those /128s on API 33+
+                // (or allow AF_INET6 on API < 33 so local IPv6 DNS is not blackholed).
+                // When split-tunneling (!isFullTunnel), explicitly allow AF_INET and AF_INET6 so all
+                // non-VPN IPv4 and IPv6 traffic (e.g., dual-stack 4G/5G) uses the default path normally.
                 if (routingPlan.isFullTunnel) {
-                    builder.addAddress("fd88::2", 128)
-                    builder.addRoute("::", 0)
+                    if (routingPlan.bypassIpv6Dns.isEmpty()) {
+                        builder.addAddress("fd88::2", 128)
+                        builder.addRoute("::", 0)
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        builder.addAddress("fd88::2", 128)
+                        builder.addRoute("::", 0)
+                        for (v6Dns in routingPlan.bypassIpv6Dns) {
+                            runCatching { builder.excludeRoute(IpPrefix(v6Dns, 128)) }
+                        }
+                    } else {
+                        builder.allowFamily(OsConstants.AF_INET6)
+                    }
+                } else {
+                    builder.allowFamily(OsConstants.AF_INET)
+                    builder.allowFamily(OsConstants.AF_INET6)
                 }
 
                 for (dns in routingPlan.dnsServers) {
@@ -250,19 +287,37 @@ class VeilTlsVpnService : VpnService() {
                     builder.setMetered(false)
                 }
 
-                // Re-check ownership right before establishing TUN so a superseded session never revokes a newer tunnel
-                if (!session.running.get() || !isCurrentSession(seq) || !app.vpnManager.isOwner(ownerToken)) {
-                    return@thread
+                // Coordinate TUN establishment under VpnManager.tunEstablishLock so a superseded
+                // VeilTLS worker can never revoke a newly started WireGuard TUN.
+                pfd = synchronized(app.vpnManager.tunEstablishLock) {
+                    if (!session.running.get() || !isCurrentSession(seq) || !app.vpnManager.isOwner(ownerToken)) {
+                        return@thread
+                    }
+                    val establishedPfd = builder.establish()
+                        ?: throw IllegalStateException("Android refused to establish VPN TUN interface")
+                    // Track the active default underlying network (Wi-Fi/cellular) for split-tunnel & system DNS fallback
+                    runCatching { setUnderlyingNetworks(null) }
+                    establishedPfd
                 }
-
-                pfd = builder.establish()
-                    ?: throw IllegalStateException("Android refused to establish VPN TUN interface")
                 session.tunInterface = pfd
 
                 val connectedSince = System.currentTimeMillis()
                 val stillActive = synchronized(sessionLock) {
                     if (activeSessionSeq == seq && session.running.get() && app.vpnManager.isOwner(ownerToken)) {
                         updateNotification("Connected: ${profile.name} (${assigned.clientIp}) • ${routingPlan.dnsSummary}")
+                        app.vpnManager.updateStateIfOwner(
+                            ownerToken,
+                            TunnelState(
+                                status = ConnectionStatus.CONNECTED,
+                                activeProfileId = profile.id,
+                                activeProfileName = profile.name,
+                                activeVpnType = VpnType.VEIL_TLS,
+                                assignedIp = assigned.clientIp,
+                                activeDnsSummary = routingPlan.dnsSummary,
+                                stats = TrafficStats(0, 0),
+                                connectedSinceMs = connectedSince
+                            )
+                        )
                         true
                     } else {
                         false
@@ -271,22 +326,10 @@ class VeilTlsVpnService : VpnService() {
                 if (!stillActive) {
                     return@thread
                 }
-                app.vpnManager.updateStateIfOwner(
-                    ownerToken,
-                    TunnelState(
-                        status = ConnectionStatus.CONNECTED,
-                        activeProfileId = profile.id,
-                        activeProfileName = profile.name,
-                        activeVpnType = VpnType.VEIL_TLS,
-                        assignedIp = assigned.clientIp,
-                        activeDnsSummary = routingPlan.dnsSummary,
-                        stats = TrafficStats(0, 0),
-                        connectedSinceMs = connectedSince
-                    )
-                )
 
                 // 4. Full-duplex TUN <-> VeilTLS encrypted frame pump
                 val tunIn = FileInputStream(pfd.fileDescriptor)
+                session.tunInputStream.set(tunIn)
                 val tunOut = FileOutputStream(pfd.fileDescriptor)
                 val tunnel = established
 
@@ -368,40 +411,46 @@ class VeilTlsVpnService : VpnService() {
                     }
                 }
 
-                if (isCurrentSession(seq)) {
-                    val failure = session.ioFailure
-                    if (failure != null && !session.stopRequested.get()) {
-                        app.vpnManager.updateStateIfOwner(
-                            ownerToken,
-                            TunnelState(
-                                status = ConnectionStatus.ERROR,
-                                errorMessage = failure.message ?: "VeilTLS connection interrupted"
+                synchronized(sessionLock) {
+                    if (activeSessionSeq == seq) {
+                        val failure = session.ioFailure
+                        if (failure != null && !session.stopRequested.get()) {
+                            app.vpnManager.updateStateIfOwner(
+                                ownerToken,
+                                TunnelState(
+                                    status = ConnectionStatus.ERROR,
+                                    errorMessage = failure.message ?: "VeilTLS connection interrupted"
+                                )
                             )
-                        )
-                    } else {
-                        app.vpnManager.updateStateIfOwner(ownerToken, TunnelState(status = ConnectionStatus.DISCONNECTED))
+                        } else {
+                            app.vpnManager.updateStateIfOwner(ownerToken, TunnelState(status = ConnectionStatus.DISCONNECTED))
+                        }
                     }
                 }
             } catch (e: Exception) {
                 session.running.set(false)
-                if (isCurrentSession(seq)) {
-                    if (!session.stopRequested.get()) {
-                        val cause = session.ioFailure ?: e
-                        app.vpnManager.updateStateIfOwner(
-                            ownerToken,
-                            TunnelState(
-                                status = ConnectionStatus.ERROR,
-                                errorMessage = cause.message ?: "VeilTLS connection failed"
+                synchronized(sessionLock) {
+                    if (activeSessionSeq == seq) {
+                        if (!session.stopRequested.get()) {
+                            val cause = session.ioFailure ?: e
+                            app.vpnManager.updateStateIfOwner(
+                                ownerToken,
+                                TunnelState(
+                                    status = ConnectionStatus.ERROR,
+                                    errorMessage = cause.message ?: "VeilTLS connection failed"
+                                )
                             )
-                        )
-                    } else {
-                        app.vpnManager.updateStateIfOwner(ownerToken, TunnelState(status = ConnectionStatus.DISCONNECTED))
+                        } else {
+                            app.vpnManager.updateStateIfOwner(ownerToken, TunnelState(status = ConnectionStatus.DISCONNECTED))
+                        }
                     }
                 }
             } finally {
                 session.running.set(false)
-                // Always close socket & TUN immediately without blocking on frame locks
+                // Always close socket, in-flight connect socket, TUN stream & PFD immediately without blocking
                 established?.closeSocket()
+                session.inFlightSocket.getAndSet(null)?.let { runCatching { it.close() } }
+                session.tunInputStream.getAndSet(null)?.let { runCatching { it.close() } }
                 pfd?.let { runCatching { it.close() } }
                 statsThread?.interrupt()
                 keepaliveThread?.interrupt()
@@ -430,11 +479,8 @@ class VeilTlsVpnService : VpnService() {
         prev?.signalStop()
         if (notifyDisconnected) {
             val app = application as VeilVpnApp
-            if (ownerToken >= 0L) {
-                app.vpnManager.updateStateIfOwner(ownerToken, TunnelState(status = ConnectionStatus.DISCONNECTED))
-            } else {
-                app.vpnManager.updateStateIfVeilTls(TunnelState(status = ConnectionStatus.DISCONNECTED))
-            }
+            val effectiveOwner = if (ownerToken >= 0L) ownerToken else (prev?.managerOwnerToken ?: -1L)
+            app.vpnManager.markVeilTlsDisconnected(effectiveOwner)
         }
     }
 
@@ -515,6 +561,14 @@ class VeilTlsVpnService : VpnService() {
             if (ihl < 20 || ihl > pkt.size) return false
             val totalLen = ((pkt[2].toInt() and 0xFF) shl 8) or (pkt[3].toInt() and 0xFF)
             if (totalLen != pkt.size || totalLen < ihl) return false
+            val srcIp = ((pkt[12].toUInt() and 0xFFu) shl 24) or
+                ((pkt[13].toUInt() and 0xFFu) shl 16) or
+                ((pkt[14].toUInt() and 0xFFu) shl 8) or
+                (pkt[15].toUInt() and 0xFFu)
+            val srcFirstOctet = ((srcIp shr 24) and 0xFFu).toInt()
+            if (srcFirstOctet == 0 || srcFirstOctet == 127 || srcFirstOctet >= 224 || srcIp == expectedDstIp) {
+                return false
+            }
             val dstIp = ((pkt[16].toUInt() and 0xFFu) shl 24) or
                 ((pkt[17].toUInt() and 0xFFu) shl 16) or
                 ((pkt[18].toUInt() and 0xFFu) shl 8) or
