@@ -208,6 +208,8 @@ class VpnManager(
     private var activeSwitchSubnets: List<String> = emptyList()
     private var pausedForLabel: String? = null
     private var autoSwitchedReason: String? = null
+    private var fullRouteOverride: Boolean = false
+    private var activeCanToggleFullRoute: Boolean = false
     private var manualOverrideActive: Boolean = false
     private var wasConnectedForOwner: Boolean = false
     private var lastWifiEvent: WifiSsidMonitor.WifiEvent = WifiSsidMonitor.WifiEvent.Disconnected
@@ -267,6 +269,7 @@ class VpnManager(
                     }
                     val chosen = if (initialSwitchMatch != null && fallbackProfile != null) fallbackProfile else profile
                     val chosenReason = if (chosen.id != profile.id) initialSwitchMatch else null
+                    val canToggleFullRoute = !FullRouteOverride.isAlreadyFullRoute(chosen.routing)
 
                     ownerSeq++
                     val nextOwner = ownerSeq
@@ -280,6 +283,8 @@ class VpnManager(
                     activeSwitchSubnets = if (fallbackProfile != null) switchSubnets else emptyList()
                     pausedForLabel = null
                     autoSwitchedReason = chosenReason
+                    fullRouteOverride = false
+                    activeCanToggleFullRoute = canToggleFullRoute
                     manualOverrideActive = (pauseMatch != null) || wasPausedSameProfile
                     wasConnectedForOwner = false
                     lastWifiEvent = effectiveWifi
@@ -292,9 +297,11 @@ class VpnManager(
                         activeVpnType = chosen.type,
                         primaryProfileId = profile.id,
                         primaryProfileName = profile.name,
-                        autoSwitchedReason = chosenReason
+                        autoSwitchedReason = chosenReason,
+                        fullRouteOverride = false,
+                        canToggleFullRoute = canToggleFullRoute
                     )
-                    ConnectPlan(nextOwner, shouldStopVeil, hasAnyWifiRulesLocked(), chosen, chosenReason)
+                    ConnectPlan(nextOwner, shouldStopVeil, hasAnyWifiRulesLocked(), chosen, chosenReason, false)
                 }
 
                 stopExistingOutsideStateLock(plan.ownerToken, plan.stopVeilTls)
@@ -315,8 +322,83 @@ class VpnManager(
                 }
 
                 when (plan.targetProfile.type) {
-                    VpnType.WIREGUARD -> connectWireGuardLocked(plan.targetProfile, plan.ownerToken)
-                    VpnType.VEIL_TLS -> connectVeilTlsLocked(plan.targetProfile, plan.ownerToken)
+                    VpnType.WIREGUARD -> connectWireGuardLocked(plan.targetProfile, plan.ownerToken, plan.fullRouteOverride)
+                    VpnType.VEIL_TLS -> connectVeilTlsLocked(plan.targetProfile, plan.ownerToken, plan.fullRouteOverride)
+                }
+            }
+        }
+    }
+
+    /**
+     * Temporarily overrides the active tunnel's routing rules to route all traffic (0.0.0.0/0,
+     * all apps, VPN DNS) without mutating any saved profile. Preserved across WireGuard <-> HTTPS/443
+     * Wi-Fi auto-switches and auto-pause/resume, and automatically resets on disconnect.
+     */
+    fun setFullRouteOverride(enabled: Boolean) {
+        scope.launch {
+            opMutex.withLock {
+                val runId = synchronized(stateLock) {
+                    val cur = _state.value
+                    if (cur.status != ConnectionStatus.CONNECTED) return@withLock
+                    if (fullRouteOverride == enabled) return@withLock
+                    if (!activeCanToggleFullRoute) return@withLock
+                    runningProfileId ?: cur.activeProfileId
+                } ?: return@withLock
+
+                val profile = profileLookup(runId)
+                if (profile == null || VpnService.prepare(context) != null) {
+                    val (revokedOwner, stopVeilTls) = synchronized(stateLock) {
+                        val cur = _state.value
+                        if ((runningProfileId ?: cur.activeProfileId) != runId) return@withLock
+                        val shouldStopVeil = cur.activeVpnType == VpnType.VEIL_TLS &&
+                            cur.status != ConnectionStatus.DISCONNECTED &&
+                            cur.status != ConnectionStatus.PAUSED_ON_TRUSTED_WIFI
+                        ownerSeq++
+                        clearAutoPauseTrackingLocked()
+                        _state.value = TunnelState(status = ConnectionStatus.DISCONNECTED)
+                        ownerSeq to shouldStopVeil
+                    }
+                    stopExistingOutsideStateLock(revokedOwner, stopVeilTls)
+                    stopWifiMonitorAndService()
+                    return@withLock
+                }
+
+                val canToggle = !FullRouteOverride.isAlreadyFullRoute(profile.routing)
+                val effectiveEnabled = if (canToggle) enabled else false
+                val (nextOwner, stopExisting, stopVeilTls) = synchronized(stateLock) {
+                    val cur = _state.value
+                    if (cur.status != ConnectionStatus.CONNECTED) return@withLock
+                    if ((runningProfileId ?: cur.activeProfileId) != runId) return@withLock
+                    if (canToggle && fullRouteOverride == effectiveEnabled) return@withLock
+
+                    val isVeilToVeil = cur.activeVpnType == VpnType.VEIL_TLS && profile.type == VpnType.VEIL_TLS
+                    val shouldStopVeil = cur.activeVpnType == VpnType.VEIL_TLS && !isVeilToVeil
+                    val shouldStopExisting = cur.activeVpnType == VpnType.WIREGUARD || shouldStopVeil
+                    ownerSeq++
+                    val token = ownerSeq
+                    fullRouteOverride = effectiveEnabled
+                    activeCanToggleFullRoute = canToggle
+                    _state.value = TunnelState(
+                        status = ConnectionStatus.CONNECTING,
+                        activeProfileId = profile.id,
+                        activeProfileName = profile.name,
+                        activeVpnType = profile.type,
+                        primaryProfileId = primaryProfileId,
+                        primaryProfileName = primaryProfileName,
+                        autoSwitchedReason = autoSwitchedReason,
+                        fullRouteOverride = effectiveEnabled,
+                        canToggleFullRoute = canToggle
+                    )
+                    Triple(token, shouldStopExisting, shouldStopVeil)
+                }
+
+                if (stopExisting) {
+                    stopExistingOutsideStateLock(nextOwner, stopVeilTls)
+                }
+
+                when (profile.type) {
+                    VpnType.WIREGUARD -> connectWireGuardLocked(profile, nextOwner, effectiveEnabled)
+                    VpnType.VEIL_TLS -> connectVeilTlsLocked(profile, nextOwner, effectiveEnabled)
                 }
             }
         }
@@ -327,7 +409,8 @@ class VpnManager(
         val stopVeilTls: Boolean,
         val hasWifiRules: Boolean,
         val targetProfile: VpnProfile,
-        val switchReason: String?
+        val switchReason: String?,
+        val fullRouteOverride: Boolean
     )
 
     fun disconnect() {
@@ -626,6 +709,8 @@ class VpnManager(
                     activeVpnType = null,
                     primaryProfileId = pid,
                     primaryProfileName = pName,
+                    fullRouteOverride = fullRouteOverride,
+                    canToggleFullRoute = false,
                     pausedSsid = effectiveMatch
                 )
                 Quad(token, shouldStopVeil, pName, effectiveMatch)
@@ -702,7 +787,8 @@ class VpnManager(
                 return
             }
 
-            val (newOwner, stopVeilTls) = synchronized(stateLock) {
+            val fallbackCanToggle = !FullRouteOverride.isAlreadyFullRoute(fallback.routing)
+            val (newOwner, stopVeilTls, overrideEnabled) = synchronized(stateLock) {
                 if (primaryProfileId != primaryId || activeSwitchProfileId != switchId) {
                     return
                 }
@@ -714,8 +800,10 @@ class VpnManager(
                 val nextOwner = ownerSeq
                 runningProfileId = fallback.id
                 autoSwitchedReason = switchMatch
+                activeCanToggleFullRoute = fallbackCanToggle
                 pausedForLabel = null
                 cancelPendingTransitionLocked()
+                val overrideOn = fullRouteOverride
                 _state.value = TunnelState(
                     status = ConnectionStatus.CONNECTING,
                     activeProfileId = fallback.id,
@@ -723,9 +811,11 @@ class VpnManager(
                     activeVpnType = fallback.type,
                     primaryProfileId = primaryId,
                     primaryProfileName = primaryProfileName,
-                    autoSwitchedReason = switchMatch
+                    autoSwitchedReason = switchMatch,
+                    fullRouteOverride = overrideOn,
+                    canToggleFullRoute = fallbackCanToggle
                 )
-                nextOwner to shouldStopVeil
+                Triple(nextOwner, shouldStopVeil, overrideOn)
             }
 
             stopExistingOutsideStateLock(newOwner, stopVeilTls)
@@ -735,8 +825,8 @@ class VpnManager(
             )
 
             when (fallback.type) {
-                VpnType.WIREGUARD -> connectWireGuardLocked(fallback, newOwner)
-                VpnType.VEIL_TLS -> connectVeilTlsLocked(fallback, newOwner)
+                VpnType.WIREGUARD -> connectWireGuardLocked(fallback, newOwner, overrideEnabled)
+                VpnType.VEIL_TLS -> connectVeilTlsLocked(fallback, newOwner, overrideEnabled)
             }
         }
     }
@@ -814,8 +904,9 @@ class VpnManager(
 
                         val sanitizedSwitchId = primary.routing.autoSwitchProfileId?.takeIf { it != primary.id }
                         val fallbackExists = sanitizedSwitchId != null && profileLookup(sanitizedSwitchId) != null
+                        val primaryCanToggle = !FullRouteOverride.isAlreadyFullRoute(primary.routing)
 
-                        val (newOwner, stopVeilTls, hasRules, hasSwitch) = synchronized(stateLock) {
+                        val primaryPlan = synchronized(stateLock) {
                             if (primaryProfileId != pid || runningProfileId == pid) return@withLock
                             val cur = _state.value
                             val shouldStopVeil = cur.activeVpnType == VpnType.VEIL_TLS &&
@@ -831,39 +922,43 @@ class VpnManager(
                             activeSwitchSsids = if (fallbackExists) primary.routing.autoSwitchSsids else emptyList()
                             activeSwitchSubnets = if (fallbackExists) primary.routing.autoSwitchSubnets else emptyList()
                             autoSwitchedReason = null
+                            activeCanToggleFullRoute = primaryCanToggle
                             pausedForLabel = null
+                            val overrideOn = fullRouteOverride
                             _state.value = TunnelState(
                                 status = ConnectionStatus.CONNECTING,
                                 activeProfileId = primary.id,
                                 activeProfileName = primary.name,
                                 activeVpnType = primary.type,
                                 primaryProfileId = primary.id,
-                                primaryProfileName = primary.name
+                                primaryProfileName = primary.name,
+                                fullRouteOverride = overrideOn,
+                                canToggleFullRoute = primaryCanToggle
                             )
                             val switchActive = activeSwitchProfileId != null &&
                                 (activeSwitchSsids.isNotEmpty() || activeSwitchSubnets.isNotEmpty())
-                            Quad(nextOwner, shouldStopVeil, hasAnyWifiRulesLocked(), switchActive)
+                            SwitchPrimaryPlan(nextOwner, shouldStopVeil, hasAnyWifiRulesLocked(), switchActive, overrideOn)
                         }
 
-                        stopExistingOutsideStateLock(newOwner, stopVeilTls)
+                        stopExistingOutsideStateLock(primaryPlan.ownerToken, primaryPlan.stopVeilTls)
 
-                        if (hasRules) {
+                        if (primaryPlan.hasRules) {
                             startOrUpdateWifiMonitorService(
                                 text = formatArmedNotificationText(
                                     primary.routing.autoDisableSsids,
                                     primary.routing.autoDisableSubnets,
-                                    hasSwitch
+                                    primaryPlan.hasSwitch
                                 ),
                                 isPaused = false
                             )
                         }
 
                         when (primary.type) {
-                            VpnType.WIREGUARD -> connectWireGuardLocked(primary, newOwner)
-                            VpnType.VEIL_TLS -> connectVeilTlsLocked(primary, newOwner)
+                            VpnType.WIREGUARD -> connectWireGuardLocked(primary, primaryPlan.ownerToken, primaryPlan.fullRouteOverride)
+                            VpnType.VEIL_TLS -> connectVeilTlsLocked(primary, primaryPlan.ownerToken, primaryPlan.fullRouteOverride)
                         }
 
-                        if (!hasRules) {
+                        if (!primaryPlan.hasRules) {
                             stopWifiMonitorAndService()
                         }
                     }
@@ -954,6 +1049,7 @@ class VpnManager(
                             }
                             val target = if (switchMatch != null && fallback != null) fallback else primary
                             val reason = if (target.id != primary.id) switchMatch else null
+                            val targetCanToggle = !FullRouteOverride.isAlreadyFullRoute(target.routing)
 
                             ownerSeq++
                             val nextOwner = ownerSeq
@@ -966,7 +1062,9 @@ class VpnManager(
                             activeSwitchSubnets = if (fallback != null) primary.routing.autoSwitchSubnets else emptyList()
                             pausedForLabel = null
                             autoSwitchedReason = reason
+                            activeCanToggleFullRoute = targetCanToggle
                             manualOverrideActive = false
+                            val overrideOn = fullRouteOverride
                             _state.value = TunnelState(
                                 status = ConnectionStatus.CONNECTING,
                                 activeProfileId = target.id,
@@ -974,9 +1072,11 @@ class VpnManager(
                                 activeVpnType = target.type,
                                 primaryProfileId = primary.id,
                                 primaryProfileName = primary.name,
-                                autoSwitchedReason = reason
+                                autoSwitchedReason = reason,
+                                fullRouteOverride = overrideOn,
+                                canToggleFullRoute = targetCanToggle
                             )
-                            ConnectPlan(nextOwner, false, hasAnyWifiRulesLocked(), target, reason)
+                            ConnectPlan(nextOwner, false, hasAnyWifiRulesLocked(), target, reason, overrideOn)
                         }
 
                         if (plan.hasWifiRules) {
@@ -993,8 +1093,8 @@ class VpnManager(
                         }
 
                         when (plan.targetProfile.type) {
-                            VpnType.WIREGUARD -> connectWireGuardLocked(plan.targetProfile, plan.ownerToken)
-                            VpnType.VEIL_TLS -> connectVeilTlsLocked(plan.targetProfile, plan.ownerToken)
+                            VpnType.WIREGUARD -> connectWireGuardLocked(plan.targetProfile, plan.ownerToken, plan.fullRouteOverride)
+                            VpnType.VEIL_TLS -> connectVeilTlsLocked(plan.targetProfile, plan.ownerToken, plan.fullRouteOverride)
                         }
 
                         if (!plan.hasWifiRules) {
@@ -1020,11 +1120,23 @@ class VpnManager(
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
-    private fun connectWireGuardLocked(profile: VpnProfile, ownerToken: Long) {
+    private data class SwitchPrimaryPlan(
+        val ownerToken: Long,
+        val stopVeilTls: Boolean,
+        val hasRules: Boolean,
+        val hasSwitch: Boolean,
+        val fullRouteOverride: Boolean
+    )
+
+    private fun connectWireGuardLocked(
+        profile: VpnProfile,
+        ownerToken: Long,
+        fullRouteOverride: Boolean = false
+    ) {
         try {
             val result = synchronized(tunEstablishLock) {
                 if (!isOwner(ownerToken)) return
-                wgController.connect(profile) { newState ->
+                wgController.connect(profile, fullRouteOverride = fullRouteOverride) { newState ->
                     if (newState == Tunnel.State.DOWN) {
                         var shouldStopMonitor = false
                         val cleared = synchronized(stateLock) {
@@ -1059,6 +1171,8 @@ class VpnManager(
                         primaryProfileId = primaryProfileId,
                         primaryProfileName = primaryProfileName,
                         autoSwitchedReason = autoSwitchedReason,
+                        fullRouteOverride = this.fullRouteOverride,
+                        canToggleFullRoute = activeCanToggleFullRoute,
                         assignedIp = result.assignedIp,
                         activeDnsSummary = result.dnsSummary,
                         stats = TrafficStats(),
@@ -1106,6 +1220,8 @@ class VpnManager(
                         primaryProfileId = if (keepArmed) primaryProfileId else null,
                         primaryProfileName = if (keepArmed) primaryProfileName else null,
                         autoSwitchedReason = if (keepArmed) autoSwitchedReason else null,
+                        fullRouteOverride = if (keepArmed) this.fullRouteOverride else false,
+                        canToggleFullRoute = if (keepArmed) activeCanToggleFullRoute else false,
                         errorMessage = e.message ?: "WireGuard failed to connect"
                     )
                 }
@@ -1117,18 +1233,25 @@ class VpnManager(
         }
     }
 
-    private fun connectVeilTlsLocked(profile: VpnProfile, ownerToken: Long) {
+    private fun connectVeilTlsLocked(
+        profile: VpnProfile,
+        ownerToken: Long,
+        fullRouteOverride: Boolean = false
+    ) {
         val intent = Intent(context, VeilTlsVpnService::class.java).apply {
             action = VeilTlsVpnService.ACTION_START
             putExtra(VeilTlsVpnService.EXTRA_PROFILE_ID, profile.id)
             putExtra(VeilTlsVpnService.EXTRA_OWNER_TOKEN, ownerToken)
+            putExtra(VeilTlsVpnService.EXTRA_FULL_ROUTE_OVERRIDE, fullRouteOverride)
         }
         try {
             ContextCompat.startForegroundService(context, intent)
         } catch (e: Exception) {
             var shouldStopMonitor = false
+            var failedAsOwner = false
             synchronized(stateLock) {
                 if (ownerSeq == ownerToken) {
+                    failedAsOwner = true
                     ownerSeq++
                     val keepArmed = wasConnectedForOwner && hasAnyWifiRulesLocked()
                     val cur = _state.value
@@ -1144,9 +1267,16 @@ class VpnManager(
                         primaryProfileId = if (keepArmed) primaryProfileId else null,
                         primaryProfileName = if (keepArmed) primaryProfileName else null,
                         autoSwitchedReason = if (keepArmed) autoSwitchedReason else null,
+                        fullRouteOverride = if (keepArmed) this.fullRouteOverride else false,
+                        canToggleFullRoute = if (keepArmed) activeCanToggleFullRoute else false,
                         errorMessage = e.message ?: "Failed to start VeilTLS service"
                     )
                 }
+            }
+            if (failedAsOwner) {
+                // Ensure any previously running VeilTLS session (e.g. during VeilTLS -> VeilTLS
+                // Full Route toggle) is torn down cleanly rather than leaking in the background.
+                runCatching { context.stopService(Intent(context, VeilTlsVpnService::class.java)) }
             }
             if (shouldStopMonitor) {
                 stopWifiMonitorAndService()
@@ -1217,6 +1347,8 @@ class VpnManager(
         activeSwitchSubnets = emptyList()
         pausedForLabel = null
         autoSwitchedReason = null
+        fullRouteOverride = false
+        activeCanToggleFullRoute = false
         manualOverrideActive = false
         wasConnectedForOwner = false
         lastWifiEvent = WifiSsidMonitor.WifiEvent.Disconnected
@@ -1270,17 +1402,22 @@ class VpnManager(
             val effectiveState = when (newState.status) {
                 ConnectionStatus.CONNECTED -> {
                     wasConnectedForOwner = true
+                    activeCanToggleFullRoute = newState.canToggleFullRoute
                     newState.copy(
                         primaryProfileId = primaryProfileId,
                         primaryProfileName = primaryProfileName,
-                        autoSwitchedReason = autoSwitchedReason
+                        autoSwitchedReason = autoSwitchedReason,
+                        fullRouteOverride = fullRouteOverride,
+                        canToggleFullRoute = activeCanToggleFullRoute
                     )
                 }
                 ConnectionStatus.CONNECTING -> {
                     newState.copy(
                         primaryProfileId = primaryProfileId,
                         primaryProfileName = primaryProfileName,
-                        autoSwitchedReason = autoSwitchedReason
+                        autoSwitchedReason = autoSwitchedReason,
+                        fullRouteOverride = fullRouteOverride,
+                        canToggleFullRoute = activeCanToggleFullRoute
                     )
                 }
                 ConnectionStatus.DISCONNECTED -> {
@@ -1302,7 +1439,9 @@ class VpnManager(
                             activeVpnType = newState.activeVpnType ?: cur.activeVpnType,
                             primaryProfileId = primaryProfileId,
                             primaryProfileName = primaryProfileName,
-                            autoSwitchedReason = autoSwitchedReason
+                            autoSwitchedReason = autoSwitchedReason,
+                            fullRouteOverride = fullRouteOverride,
+                            canToggleFullRoute = activeCanToggleFullRoute
                         )
                     }
                 }

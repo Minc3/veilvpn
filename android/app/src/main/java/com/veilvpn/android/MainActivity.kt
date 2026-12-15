@@ -104,6 +104,7 @@ class MainActivity : ComponentActivity() {
                             storageError = storageError,
                             onConnect = { profile -> requestVpnAndConnect(profile) },
                             onDisconnect = { viewModel.disconnect() },
+                            onToggleFullRoute = { enabled -> viewModel.setFullRouteOverride(enabled) },
                             onAddProfile = { type -> viewModel.openCreateEditor(type) },
                             onScanWireGuardQr = { viewModel.openQrScanner() },
                             onImportWireGuardConf = { name, conf -> viewModel.importWireGuardConf(name, conf) },

@@ -109,6 +109,8 @@ data class TunnelState(
     val primaryProfileId: String? = null,
     val primaryProfileName: String? = null,
     val autoSwitchedReason: String? = null,
+    val fullRouteOverride: Boolean = false,
+    val canToggleFullRoute: Boolean = false,
     val assignedIp: String? = null,
     val activeDnsSummary: String? = null,
     val pausedSsid: String? = null,

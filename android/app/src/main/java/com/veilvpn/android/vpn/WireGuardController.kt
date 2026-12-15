@@ -41,9 +41,14 @@ class WireGuardController(private val context: Context) {
         val dnsSummary: String
     )
 
-    fun connect(profile: VpnProfile, onState: (Tunnel.State) -> Unit): ConnectResult = synchronized(lock) {
+    fun connect(
+        profile: VpnProfile,
+        fullRouteOverride: Boolean = false,
+        onState: (Tunnel.State) -> Unit
+    ): ConnectResult = synchronized(lock) {
         disconnect()
         val wg = requireNotNull(profile.wireGuard) { "Missing WireGuard configuration" }
+        val effectiveRouting = FullRouteOverride.apply(profile.routing, fullRouteOverride)
 
         val profileDnsList = wg.dns.split(",", " ", "\n")
             .map { it.trim() }
@@ -51,7 +56,7 @@ class WireGuardController(private val context: Context) {
 
         val routingPlan = NetworkDnsHelper.resolveRoutingPlan(
             context = context,
-            routing = profile.routing,
+            routing = effectiveRouting,
             serverOrProfileDns = profileDnsList
         )
 
@@ -78,18 +83,18 @@ class WireGuardController(private val context: Context) {
         }
 
         // Apply per-app split tunneling
-        when (profile.routing.appRoutingMode) {
+        when (effectiveRouting.appRoutingMode) {
             AppRoutingMode.ALL_APPS -> {
                 ifaceBuilder.excludeApplication(context.packageName)
             }
             AppRoutingMode.EXCLUDE_SELECTED -> {
-                (profile.routing.selectedPackages + context.packageName)
+                (effectiveRouting.selectedPackages + context.packageName)
                     .distinct()
                     .forEach { ifaceBuilder.excludeApplication(it) }
             }
             AppRoutingMode.INCLUDE_SELECTED -> {
                 val pm = context.packageManager
-                val allowed = profile.routing.selectedPackages
+                val allowed = effectiveRouting.selectedPackages
                     .filter { it != context.packageName }
                     .distinct()
                     .filter { pkg -> runCatching { pm.getApplicationInfo(pkg, 0) }.isSuccess }

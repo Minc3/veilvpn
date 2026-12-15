@@ -4,12 +4,51 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import com.veilvpn.android.model.AppRoutingMode
 import com.veilvpn.android.model.DnsRoutingMode
 import com.veilvpn.android.model.RoutingConfig
 import com.veilvpn.android.routing.CidrCalculator
 import com.veilvpn.android.routing.IPv4Cidr
 import java.net.Inet4Address
 import java.net.Inet6Address
+
+/**
+ * Pure, testable helpers for the temporary "Full Route" override on the main screen.
+ */
+object FullRouteOverride {
+    /**
+     * Returns true when [routing] already routes all IPv4 traffic (`0.0.0.0/0` with no exclusions)
+     * across all apps — in which case the temporary "Full Route" toggle is hidden.
+     */
+    fun isAlreadyFullRoute(routing: RoutingConfig): Boolean {
+        if (routing.appRoutingMode != AppRoutingMode.ALL_APPS) return false
+        val included = runCatching { CidrCalculator.parseListStrict(routing.includedCidrs) }.getOrNull() ?: return false
+        val excluded = runCatching { CidrCalculator.parseListStrict(routing.excludedCidrs) }.getOrNull() ?: return false
+        val effective = CidrCalculator.computeEffectiveRoutes(included = included, excluded = excluded)
+        return effective.size == 1 && effective[0].prefixLength == 0
+    }
+
+    /**
+     * Returns the effective [RoutingConfig] with the temporary Full Route override applied
+     * (all apps, `0.0.0.0/0` with no excluded CIDRs, and VPN DNS if the profile was bypassing DNS)
+     * without mutating the saved profile. No-op when [fullRouteOverride] is false or [routing]
+     * is already full-route.
+     */
+    fun apply(routing: RoutingConfig, fullRouteOverride: Boolean): RoutingConfig {
+        if (!fullRouteOverride || isAlreadyFullRoute(routing)) return routing
+        return routing.copy(
+            appRoutingMode = AppRoutingMode.ALL_APPS,
+            selectedPackages = emptyList(),
+            includedCidrs = listOf("0.0.0.0/0"),
+            excludedCidrs = emptyList(),
+            dnsRoutingMode = if (routing.dnsRoutingMode == DnsRoutingMode.BYPASS_VPN) {
+                DnsRoutingMode.VPN_SERVER
+            } else {
+                routing.dnsRoutingMode
+            }
+        )
+    }
+}
 
 data class ResolvedRoutingPlan(
     val routes: List<IPv4Cidr>,

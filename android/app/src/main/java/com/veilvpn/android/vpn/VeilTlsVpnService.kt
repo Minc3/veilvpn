@@ -182,6 +182,7 @@ class VeilTlsVpnService : VpnService() {
             ACTION_START -> {
                 val profileId = intent.getStringExtra(EXTRA_PROFILE_ID)
                 val ownerToken = intent.getLongExtra(EXTRA_OWNER_TOKEN, 0L)
+                val fullRouteOverride = intent.getBooleanExtra(EXTRA_FULL_ROUTE_OVERRIDE, false)
                 val app = application as VeilVpnApp
 
                 synchronized(sessionLock) {
@@ -198,6 +199,7 @@ class VeilTlsVpnService : VpnService() {
 
                     val profile = profileId?.let { app.repository.getById(it) }
                     if (profile == null || profile.type != VpnType.VEIL_TLS || profile.veilTls == null) {
+                        stopActiveSessionLocked(notifyDisconnected = false, ownerToken = -1L)
                         app.vpnManager.updateStateIfOwner(
                             ownerToken,
                             TunnelState(
@@ -211,7 +213,7 @@ class VeilTlsVpnService : VpnService() {
                     }
 
                     updateNotification("Connecting to ${profile.name} (HTTPS/443)…")
-                    startTunnelLocked(profile, ownerToken, startId)
+                    startTunnelLocked(profile, ownerToken, startId, fullRouteOverride)
                 }
                 return START_NOT_STICKY
             }
@@ -243,7 +245,12 @@ class VeilTlsVpnService : VpnService() {
         activeSessionSeq == seq
     }
 
-    private fun startTunnelLocked(profile: VpnProfile, ownerToken: Long, startId: Int) {
+    private fun startTunnelLocked(
+        profile: VpnProfile,
+        ownerToken: Long,
+        startId: Int,
+        fullRouteOverride: Boolean
+    ) {
         activeSessionSeq++
         val seq = activeSessionSeq
         currentSession?.signalStop()
@@ -270,7 +277,7 @@ class VeilTlsVpnService : VpnService() {
                 var activeVeilCfg = veilCfg
                 var retryAttempt = 0
                 while (!session.stopRequested.get() && isCurrentSession(seq) && app.vpnManager.isOwner(ownerToken)) {
-                    when (val outcome = runSingleAttempt(app, session, activeProfile, activeVeilCfg, ownerToken, seq)) {
+                    when (val outcome = runSingleAttempt(app, session, activeProfile, activeVeilCfg, ownerToken, seq, fullRouteOverride)) {
                         AttemptOutcome.Stopped -> break
                         AttemptOutcome.CleanDisconnect -> {
                             synchronized(sessionLock) {
@@ -418,7 +425,8 @@ class VeilTlsVpnService : VpnService() {
         profile: VpnProfile,
         veilCfg: VeilTlsConfig,
         ownerToken: Long,
-        seq: Long
+        seq: Long,
+        fullRouteOverride: Boolean
     ): AttemptOutcome {
         val attemptRunning = AtomicBoolean(true)
         session.currentAttemptRunning.set(attemptRunning)
@@ -469,9 +477,12 @@ class VeilTlsVpnService : VpnService() {
                 "Server assigned invalid DNS IPv4 address: ${assigned.dnsIp}"
             }
             val effectiveMtu = assigned.mtu.coerceIn(576, 1500)
+            val canToggleFullRoute = !FullRouteOverride.isAlreadyFullRoute(profile.routing)
+            val overrideApplied = fullRouteOverride && canToggleFullRoute
+            val effectiveRouting = FullRouteOverride.apply(profile.routing, fullRouteOverride)
             val routingPlan = NetworkDnsHelper.resolveRoutingPlan(
                 context = this,
-                routing = profile.routing,
+                routing = effectiveRouting,
                 serverOrProfileDns = listOf(assigned.dnsIp)
             )
 
@@ -515,18 +526,18 @@ class VeilTlsVpnService : VpnService() {
             }
 
             // Apply per-app split tunneling
-            when (profile.routing.appRoutingMode) {
+            when (effectiveRouting.appRoutingMode) {
                 AppRoutingMode.ALL_APPS -> {
                     runCatching { builder.addDisallowedApplication(packageName) }
                 }
                 AppRoutingMode.EXCLUDE_SELECTED -> {
-                    val excluded = (profile.routing.selectedPackages + packageName).distinct()
+                    val excluded = (effectiveRouting.selectedPackages + packageName).distinct()
                     for (pkg in excluded) {
                         runCatching { builder.addDisallowedApplication(pkg) }
                     }
                 }
                 AppRoutingMode.INCLUDE_SELECTED -> {
-                    val allowed = profile.routing.selectedPackages.filter { it != packageName }.distinct()
+                    val allowed = effectiveRouting.selectedPackages.filter { it != packageName }.distinct()
                     var addedCount = 0
                     for (pkg in allowed) {
                         if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) {
@@ -560,7 +571,8 @@ class VeilTlsVpnService : VpnService() {
             val connectedSince = System.currentTimeMillis()
             val stillActive = synchronized(sessionLock) {
                 if (activeSessionSeq == seq && !session.stopRequested.get() && app.vpnManager.isOwner(ownerToken)) {
-                    updateNotification("Connected: ${profile.name} (${assigned.clientIp}) • ${routingPlan.dnsSummary}")
+                    val routeTag = if (overrideApplied) " • Full Route" else ""
+                    updateNotification("Connected: ${profile.name} (${assigned.clientIp})$routeTag • ${routingPlan.dnsSummary}")
                     app.vpnManager.updateStateIfOwner(
                         ownerToken,
                         TunnelState(
@@ -568,6 +580,7 @@ class VeilTlsVpnService : VpnService() {
                             activeProfileId = profile.id,
                             activeProfileName = profile.name,
                             activeVpnType = VpnType.VEIL_TLS,
+                            canToggleFullRoute = canToggleFullRoute,
                             assignedIp = assigned.clientIp,
                             activeDnsSummary = routingPlan.dnsSummary,
                             stats = TrafficStats(0, 0),
@@ -814,6 +827,7 @@ class VeilTlsVpnService : VpnService() {
         const val ACTION_STOP = "com.veilvpn.android.action.STOP_VEILTLS"
         const val EXTRA_PROFILE_ID = "profile_id"
         const val EXTRA_OWNER_TOKEN = "owner_token"
+        const val EXTRA_FULL_ROUTE_OVERRIDE = "full_route_override"
         private const val CHANNEL_ID = "veilvpn_tunnel_channel"
         private const val NOTIFICATION_ID = 44301
 

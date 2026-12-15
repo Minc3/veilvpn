@@ -1,9 +1,12 @@
 package com.veilvpn.android.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,13 +17,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Https
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Star
@@ -42,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -55,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.veilvpn.android.model.AppRoutingMode
 import com.veilvpn.android.model.ConnectionStatus
@@ -71,6 +79,7 @@ fun HomeScreen(
     storageError: String? = null,
     onConnect: (VpnProfile) -> Unit,
     onDisconnect: () -> Unit,
+    onToggleFullRoute: (Boolean) -> Unit,
     onAddProfile: (VpnType) -> Unit,
     onScanWireGuardQr: () -> Unit,
     onImportWireGuardConf: (String, String) -> Result<VpnProfile>,
@@ -166,7 +175,8 @@ fun HomeScreen(
                     state = tunnelState,
                     defaultProfile = defaultProfile,
                     onConnectDefault = { defaultProfile?.let(onConnect) },
-                    onDisconnect = onDisconnect
+                    onDisconnect = onDisconnect,
+                    onToggleFullRoute = onToggleFullRoute
                 )
             }
 
@@ -263,7 +273,8 @@ private fun StatusCard(
     state: TunnelState,
     defaultProfile: VpnProfile?,
     onConnectDefault: () -> Unit,
-    onDisconnect: () -> Unit
+    onDisconnect: () -> Unit,
+    onToggleFullRoute: (Boolean) -> Unit
 ) {
     val (statusLabel, accentColor) = when (state.status) {
         ConnectionStatus.CONNECTED -> "Connected" to Color(0xFF22C55E)
@@ -273,16 +284,24 @@ private fun StatusCard(
         ConnectionStatus.ERROR -> "Error" to MaterialTheme.colorScheme.error
         ConnectionStatus.DISCONNECTED -> "Disconnected" to MaterialTheme.colorScheme.onSurfaceVariant
     }
+    val showFullRouteButton = state.status == ConnectionStatus.CONNECTED && state.canToggleFullRoute
+    val fullRouteActive = state.fullRouteOverride && state.canToggleFullRoute &&
+        (state.status == ConnectionStatus.CONNECTED || state.status == ConnectionStatus.CONNECTING)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        border = if (fullRouteActive) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+        } else {
+            null
+        }
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = if (showFullRouteButton) Alignment.Top else Alignment.CenterVertically
             ) {
                 Row(
                     modifier = Modifier.weight(1f),
@@ -300,7 +319,9 @@ private fun StatusCard(
                             text = statusLabel,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            color = accentColor
+                            color = accentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         val subtitle = when (state.status) {
                             ConnectionStatus.PAUSED_ON_TRUSTED_WIFI ->
@@ -317,7 +338,9 @@ private fun StatusCard(
                         Text(
                             text = subtitle,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -327,23 +350,87 @@ private fun StatusCard(
                     (state.status == ConnectionStatus.ERROR && state.activeProfileId != null)
                 ) {
                     Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = onDisconnect,
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    Column(
+                        modifier = Modifier.width(IntrinsicSize.Max),
+                        horizontalAlignment = Alignment.End
                     ) {
-                        Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            when (state.status) {
-                                ConnectionStatus.PAUSED_ON_TRUSTED_WIFI -> "Turn Off"
-                                else -> "Stop"
+                        Button(
+                            onClick = onDisconnect,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                        ) {
+                            Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                when (state.status) {
+                                    ConnectionStatus.PAUSED_ON_TRUSTED_WIFI -> "Turn Off"
+                                    else -> "Stop"
+                                }
+                            )
+                        }
+                        if (showFullRouteButton) {
+                            Spacer(Modifier.height(6.dp))
+                            val compactPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            if (state.fullRouteOverride) {
+                                Button(
+                                    onClick = { onToggleFullRoute(false) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = compactPadding
+                                ) {
+                                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Full Route", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onToggleFullRoute(true) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = compactPadding,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                                ) {
+                                    Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Full Route", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
-                        )
+                        }
                     }
                 } else if (defaultProfile != null) {
                     Spacer(Modifier.width(8.dp))
                     Button(onClick = onConnectDefault) {
                         Text("Connect")
+                    }
+                }
+            }
+
+            if (fullRouteActive) {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Public,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (state.status == ConnectionStatus.CONNECTING) {
+                                "Connecting with Full Route — all traffic (0.0.0.0/0), all apps & VPN DNS (temporary)"
+                            } else {
+                                "Full Route active — all traffic (0.0.0.0/0), all apps & VPN DNS (temporary)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
                     }
                 }
             }

@@ -87,6 +87,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         app.vpnManager.disconnect()
     }
 
+    fun setFullRouteOverride(enabled: Boolean) {
+        app.vpnManager.setFullRouteOverride(enabled)
+    }
+
     override fun onCleared() {
         _editorTarget.value = EditorTarget.None
         pendingProfileToConnect = null
