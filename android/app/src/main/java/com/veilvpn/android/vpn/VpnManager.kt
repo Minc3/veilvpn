@@ -1263,6 +1263,7 @@ class VpnManager(
 
     internal fun updateStateIfOwner(ownerToken: Long, newState: TunnelState) {
         var shouldStopMonitor = false
+        var updatedMonitorText: String? = null
         synchronized(stateLock) {
             if (ownerSeq != ownerToken) return
             val cur = _state.value
@@ -1293,6 +1294,8 @@ class VpnManager(
                         shouldStopMonitor = true
                         newState
                     } else {
+                        val profileLabel = newState.activeProfileName ?: cur.activeProfileName ?: "VPN"
+                        updatedMonitorText = "$profileLabel disconnected (error) — Wi-Fi rules armed"
                         newState.copy(
                             activeProfileId = newState.activeProfileId ?: cur.activeProfileId,
                             activeProfileName = newState.activeProfileName ?: cur.activeProfileName,
@@ -1309,6 +1312,8 @@ class VpnManager(
         }
         if (shouldStopMonitor) {
             stopWifiMonitorAndService()
+        } else if (updatedMonitorText != null) {
+            startOrUpdateWifiMonitorService(text = updatedMonitorText, isPaused = false)
         }
     }
 

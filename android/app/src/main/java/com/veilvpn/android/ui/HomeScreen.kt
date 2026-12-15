@@ -267,7 +267,8 @@ private fun StatusCard(
 ) {
     val (statusLabel, accentColor) = when (state.status) {
         ConnectionStatus.CONNECTED -> "Connected" to Color(0xFF22C55E)
-        ConnectionStatus.CONNECTING -> "Connecting…" to Color(0xFFF59E0B)
+        ConnectionStatus.CONNECTING ->
+            (if (state.retryMessage != null) "Retrying…" else "Connecting…") to Color(0xFFF59E0B)
         ConnectionStatus.PAUSED_ON_TRUSTED_WIFI -> "Paused on Trusted Wi-Fi" to Color(0xFF0EA5E9)
         ConnectionStatus.ERROR -> "Error" to MaterialTheme.colorScheme.error
         ConnectionStatus.DISCONNECTED -> "Disconnected" to MaterialTheme.colorScheme.onSurfaceVariant
@@ -394,6 +395,17 @@ private fun StatusCard(
                         text = "Up: ${formatBytes(state.stats.txBytes)}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            state.retryMessage?.let { retryMsg ->
+                if (state.status == ConnectionStatus.CONNECTING) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = retryMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFF59E0B)
                     )
                 }
             }

@@ -77,6 +77,7 @@ object VeilTlsClient {
         val psk = if (cfg.presharedKey.isBlank()) ByteArray(0) else VeilTlsCrypto.parseKey(cfg.presharedKey)
 
         val rawSocket = Socket()
+        var sslSocket: SSLSocket? = null
         onSocketCreated(rawSocket)
         try {
             // Bind to an ephemeral local port BEFORE protectSocket() so the OS file descriptor
@@ -91,10 +92,11 @@ object VeilTlsClient {
             rawSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
 
             val sslContext = buildSslContext(cfg.spkiPin.trim())
-            val sslSocket = sslContext.socketFactory.createSocket(rawSocket, sniHost, port, true) as SSLSocket
-            onSocketCreated(sslSocket)
-            sslSocket.enabledProtocols = arrayOf("TLSv1.3")
-            val params = sslSocket.sslParameters
+            val wrappedSocket = sslContext.socketFactory.createSocket(rawSocket, sniHost, port, true) as SSLSocket
+            sslSocket = wrappedSocket
+            onSocketCreated(wrappedSocket)
+            wrappedSocket.enabledProtocols = arrayOf("TLSv1.3")
+            val params = wrappedSocket.sslParameters
             if (isValidHostname(sniHost)) {
                 params.serverNames = listOf(SNIHostName(sniHost))
             }
@@ -103,18 +105,18 @@ object VeilTlsClient {
                 params.endpointIdentificationAlgorithm = "HTTPS"
             }
             params.applicationProtocols = arrayOf("http/1.1")
-            sslSocket.sslParameters = params
-            sslSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
-            sslSocket.startHandshake()
+            wrappedSocket.sslParameters = params
+            wrappedSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
+            wrappedSocket.startHandshake()
 
-            val peerCerts = sslSocket.session.peerCertificates
+            val peerCerts = wrappedSocket.session.peerCertificates
             if (peerCerts.isEmpty() || peerCerts[0] !is X509Certificate) {
                 throw SecurityException("Server presented no X.509 certificate")
             }
             val leafCert = peerCerts[0] as X509Certificate
             if (cfg.spkiPin.isBlank()) {
                 val verifier = HttpsURLConnection.getDefaultHostnameVerifier()
-                if (!verifier.verify(sniHost, sslSocket.session)) {
+                if (!verifier.verify(sniHost, wrappedSocket.session)) {
                     throw SecurityException("TLS hostname/IP SAN verification failed for $sniHost")
                 }
             }
@@ -152,11 +154,11 @@ object VeilTlsClient {
                     append("\r\n")
                 }
 
-                val out = sslSocket.outputStream
+                val out = wrappedSocket.outputStream
                 out.write(request.toByteArray(Charsets.US_ASCII))
                 out.flush()
 
-                val bufferedIn = BufferedInputStream(sslSocket.inputStream, 16384)
+                val bufferedIn = BufferedInputStream(wrappedSocket.inputStream, 16384)
                 val (statusCode, headers) = readHttpResponseHeaders(bufferedIn)
                 if (statusCode != 101) {
                     throw SecurityException("VeilTLS handshake rejected (server responded HTTP $statusCode — check keys, clock, and path)")
@@ -171,20 +173,22 @@ object VeilTlsClient {
                     ?: throw SecurityException("Missing VeilTLS response header $responseHeader")
 
                 val (sessionKeys, assignedCfg) = hsState.complete(respToken)
-                // Steady-state read timeout; keepalive probes keep active tunnels alive
-                sslSocket.soTimeout = 95_000
-
-                val frameConn = VeilTlsFrameConn(
-                    inputStream = bufferedIn,
-                    outputStream = out,
-                    sendKey = sessionKeys.c2sKey,
-                    recvKey = sessionKeys.s2cKey,
-                    maxPad = cfg.maxPadding
-                )
-                sessionKeys.zero()
+                val frameConn = try {
+                    // Steady-state read timeout; keepalive probes keep active tunnels alive
+                    wrappedSocket.soTimeout = 95_000
+                    VeilTlsFrameConn(
+                        inputStream = bufferedIn,
+                        outputStream = out,
+                        sendKey = sessionKeys.c2sKey,
+                        recvKey = sessionKeys.s2cKey,
+                        maxPad = cfg.maxPadding
+                    )
+                } finally {
+                    sessionKeys.zero()
+                }
 
                 return EstablishedTunnel(
-                    socket = sslSocket,
+                    socket = wrappedSocket,
                     frames = frameConn,
                     assignedConfig = assignedCfg
                 )
@@ -194,6 +198,7 @@ object VeilTlsClient {
         } catch (e: Exception) {
             clientPriv.fill(0)
             psk.fill(0)
+            runCatching { sslSocket?.close() }
             runCatching { rawSocket.close() }
             throw e
         }

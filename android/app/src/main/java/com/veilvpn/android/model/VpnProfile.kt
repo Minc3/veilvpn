@@ -114,5 +114,6 @@ data class TunnelState(
     val pausedSsid: String? = null,
     val stats: TrafficStats = TrafficStats(),
     val errorMessage: String? = null,
+    val retryMessage: String? = null,
     val connectedSinceMs: Long? = null
 )
