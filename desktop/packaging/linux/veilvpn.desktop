@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=VeilVPN
+GenericName=VPN Client
+Comment=WireGuard + HTTPS/443 Stealth VPN with Port-Based & Split Routing
+Exec=/usr/bin/veilvpn-gui
+Icon=veilvpn
+Terminal=false
+Type=Application
+Categories=Network;Security;
+Keywords=vpn;wireguard;veiltls;ssh;privacy;proxy;
+StartupWMClass=VeilVPN

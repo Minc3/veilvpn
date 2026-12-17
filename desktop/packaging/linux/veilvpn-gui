@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+# Launch VeilVPN Desktop elevated via Polkit (fixed argument: 'gui' only).
+# VeilVPN automatically de-escalates the desktop app window back to your normal user.
+if [ "$(id -u)" -eq 0 ]; then
+  exec /usr/bin/veilvpn gui
+fi
+
+if command -v pkexec >/dev/null 2>&1; then
+  exec pkexec /usr/bin/veilvpn gui
+fi
+
+exec /usr/bin/veilvpn gui

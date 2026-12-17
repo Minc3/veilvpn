@@ -61,6 +61,7 @@ import com.veilvpn.android.crypto.VeilTlsCrypto
 import com.veilvpn.android.data.ProfileRepository
 import com.veilvpn.android.model.AppRoutingMode
 import com.veilvpn.android.model.DnsRoutingMode
+import com.veilvpn.android.model.PortRoutingMode
 import com.veilvpn.android.model.RoutingConfig
 import com.veilvpn.android.model.VeilTlsConfig
 import com.veilvpn.android.model.VpnProfile
@@ -787,7 +788,9 @@ fun ProfileEditorScreen(
                         autoDisableSubnetsText = autoDisableSubnetsText,
                         autoSwitchProfileId = autoSwitchProfileId,
                         autoSwitchSsidsText = autoSwitchSsidsText,
-                        autoSwitchSubnetsText = autoSwitchSubnetsText
+                        autoSwitchSubnetsText = autoSwitchSubnetsText,
+                        preservedPortRoutingMode = initRouting.portRoutingMode,
+                        preservedRoutedPorts = initRouting.routedPorts
                     )
                     if (result.isSuccess) {
                         onSave(result.getOrThrow())
@@ -902,7 +905,9 @@ private fun validateAndBuild(
     autoDisableSubnetsText: String,
     autoSwitchProfileId: String?,
     autoSwitchSsidsText: String,
-    autoSwitchSubnetsText: String
+    autoSwitchSubnetsText: String,
+    preservedPortRoutingMode: PortRoutingMode = PortRoutingMode.DISABLED,
+    preservedRoutedPorts: List<String> = emptyList()
 ): Result<VpnProfile> = runCatching {
     require(name.trim().isNotEmpty()) { "Profile name is required" }
     val cleanName = ProfileRepository.sanitizeDisplayName(name)
@@ -965,6 +970,8 @@ private fun validateAndBuild(
         excludedCidrs = excluded,
         dnsRoutingMode = dnsMode,
         customDnsServers = customDns.ifEmpty { listOf("1.1.1.1", "9.9.9.9") },
+        portRoutingMode = preservedPortRoutingMode,
+        routedPorts = preservedRoutedPorts,
         autoDisableSsids = parsedAutoDisableSsids,
         autoDisableSubnets = parsedAutoDisableSubnets,
         autoSwitchProfileId = sanitizedSwitchId,

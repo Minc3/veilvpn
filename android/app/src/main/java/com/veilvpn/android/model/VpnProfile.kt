@@ -30,6 +30,16 @@ enum class DnsRoutingMode {
 }
 
 @Serializable
+enum class PortRoutingMode {
+    /** Standard IP/CIDR routing (default). */
+    DISABLED,
+    /** Desktop (Linux/Windows): route ONLY outbound traffic matching [RoutingConfig.routedPorts] through the VPN. */
+    ONLY_SELECTED_PORTS,
+    /** Desktop (Linux/Windows): route [RoutingConfig.includedCidrs] PLUS outbound traffic matching [RoutingConfig.routedPorts] through the VPN. */
+    INCLUDE_WITH_CIDRS
+}
+
+@Serializable
 data class RoutingConfig(
     val appRoutingMode: AppRoutingMode = AppRoutingMode.ALL_APPS,
     val selectedPackages: List<String> = emptyList(),
@@ -37,6 +47,10 @@ data class RoutingConfig(
     val excludedCidrs: List<String> = emptyList(),
     val dnsRoutingMode: DnsRoutingMode = DnsRoutingMode.VPN_SERVER,
     val customDnsServers: List<String> = listOf("1.1.1.1", "9.9.9.9"),
+    /** Desktop (Linux/Windows) port-based routing mode (preserved across config exports/imports). */
+    val portRoutingMode: PortRoutingMode = PortRoutingMode.DISABLED,
+    /** Destination port rules for port-based routing, e.g. "22", "tcp/22", "udp/53", "tcp/8000-8080". */
+    val routedPorts: List<String> = emptyList(),
     /** Trusted Wi-Fi SSID names on which the VPN automatically pauses and auto-resumes when disconnected. */
     val autoDisableSsids: List<String> = emptyList(),
     /** Trusted local Wi-Fi IPv4 CIDRs/subnets (e.g. 192.168.1.0/24) on which the VPN auto-pauses (no Location permission needed). */

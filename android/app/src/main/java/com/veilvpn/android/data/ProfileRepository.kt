@@ -66,12 +66,7 @@ class ProfileRepository(context: Context) {
     @Synchronized
     fun upsert(profile: VpnProfile): Result<Unit> = runCatching {
         if (loadFailed && storeFile.exists()) {
-            // Preserve the unreadable encrypted file as a 0600 backup rather than silently destroying keys.
-            val backup = File(storeFile.parentFile, "veilvpn_profiles.enc.bak.${System.currentTimeMillis()}")
-            runCatching {
-                storeFile.copyTo(backup, overwrite = true)
-                enforceOwnerOnlyMode(backup)
-            }
+            backupUnreadableStoreLocked()
             loadFailed = false
         }
         val sanitizedSwitchId = profile.routing.autoSwitchProfileId?.takeIf { targetId ->
@@ -100,6 +95,75 @@ class ProfileRepository(context: Context) {
         _storageError.value = null
     }.onFailure { err ->
         _storageError.value = "Failed to save encrypted profile store: ${err.message}"
+    }
+
+    @Synchronized
+    fun upsertAll(imported: List<VpnProfile>): Result<Unit> = runCatching {
+        if (imported.isEmpty()) return@runCatching
+        if (loadFailed && storeFile.exists()) {
+            backupUnreadableStoreLocked()
+            loadFailed = false
+        }
+        var seenIncomingDefault = false
+        val normalizedIncoming = imported.map { p ->
+            if (p.isDefault) {
+                if (seenIncomingDefault) {
+                    p.copy(isDefault = false)
+                } else {
+                    seenIncomingDefault = true
+                    p
+                }
+            } else {
+                p
+            }
+        }.let { list ->
+            if (_profiles.value.isEmpty() && !seenIncomingDefault && list.isNotEmpty()) {
+                seenIncomingDefault = true
+                listOf(list.first().copy(isDefault = true)) + list.drop(1)
+            } else {
+                list
+            }
+        }
+
+        val baseList = _profiles.value.map { existing ->
+            if (seenIncomingDefault && existing.isDefault) existing.copy(isDefault = false) else existing
+        }.toMutableList()
+
+        val allIds = (baseList.map { it.id } + normalizedIncoming.map { it.id }).toSet()
+        for (raw in normalizedIncoming) {
+            val validSwitch = raw.routing.autoSwitchProfileId?.takeIf { it != raw.id && it in allIds }
+            val sanitized = if (validSwitch != raw.routing.autoSwitchProfileId) {
+                raw.copy(routing = raw.routing.copy(autoSwitchProfileId = validSwitch))
+            } else {
+                raw
+            }
+            val idx = baseList.indexOfFirst { it.id == sanitized.id }
+            if (idx >= 0) {
+                baseList[idx] = sanitized
+            } else {
+                baseList.add(sanitized)
+            }
+        }
+        saveToDisk(baseList)
+        _profiles.value = baseList
+        _storageError.value = null
+    }.onFailure { err ->
+        _storageError.value = "Failed to save encrypted profile store: ${err.message}"
+    }
+
+    private fun backupUnreadableStoreLocked() {
+        val backup = File(storeFile.parentFile, "veilvpn_profiles.enc.bak.${System.currentTimeMillis()}")
+        runCatching {
+            backup.createNewFile()
+            enforceOwnerOnlyMode(backup)
+            storeFile.inputStream().use { input ->
+                backup.outputStream().use { output ->
+                    input.copyTo(output)
+                    output.fd.sync()
+                }
+            }
+            enforceOwnerOnlyMode(backup)
+        }
     }
 
     @Synchronized

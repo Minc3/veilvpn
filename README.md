@@ -1,11 +1,11 @@
 # VeilVPN
 
-**VeilVPN** is a native Kotlin/Jetpack Compose Android VPN application supporting **two distinct VPN protocols in one app**, paired with a **heavily hardened Go HTTPS/443 VPN server** deployed via Docker Compose:
+**VeilVPN** is a cross-platform VPN suite for **Android**, **Windows (x64)**, and **Ubuntu / Linux (x64)** supporting **two distinct VPN protocols in one app**, paired with a **heavily hardened Go HTTPS/443 VPN server** deployed via Docker Compose:
 
-1. **WireGuard Tunnel** — Native userspace WireGuard powered by the official `com.wireguard.android:tunnel` (`wireguard-go`) library, with keypair generation, `.conf` import, and **native camera QR code scanning** (CameraX + ZXing, zero Play Services required).
+1. **WireGuard Tunnel** — Native userspace WireGuard powered by the official `wireguard-go` / `com.wireguard.android:tunnel` libraries, with keypair generation, `.conf` import/export, and native camera QR code scanning on Android.
 2. **VeilTLS (HTTPS/443 Key-Authenticated Stealth VPN)** — Covert Layer-3 VPN running over standard TLS 1.3 on TCP port `443` with WireGuard-style asymmetric X25519 keys (and optional PSK) — **zero usernames or passwords** — and active-probe-resistant decoy HTTPS fallback.
 
-Both VPN modes in the Android app feature full **per-app split tunneling**, **IP/CIDR split routing**, and **DNS routing control**.
+All VeilVPN apps support **portable config download/export & import** (`.veilvpn.json` full-fidelity bundle, standard WireGuard `.conf`, and `veiltls://v1/` URI) so you can move profiles cleanly between Android, Windows, and Ubuntu Linux. The Desktop apps also feature **Port-Based Routing** (e.g. route only outbound SSH port `22` through the VPN while keeping all other traffic local).
 
 ---
 
@@ -25,6 +25,19 @@ Both VPN modes in the Android app feature full **per-app split tunneling**, **IP
   - **Over VPN (Server / Profile DNS)** — Routes DNS through the VPN tunnel using server-assigned (VeilTLS) or profile (WireGuard) DNS.
   - **Over VPN (Custom DNS)** — Routes custom DNS servers (e.g. `1.1.1.1`, `9.9.9.9`) inside the VPN tunnel, even with split IP routes.
   - **Bypass VPN (System / Local DNS)** — Keeps DNS off the tunnel and automatically excludes active underlying Wi-Fi/cellular DNS IPs.
+- **Portable Config Download & Import**:
+  - Download any single profile (or all profiles at once) as a portable `.veilvpn.json` bundle (preserving keys, split routes, DNS rules, auto-pause/auto-switch, and port rules), or export standard WireGuard `.conf` / `veiltls://v1/` URIs to copy cleanly to Windows, Ubuntu Linux, or another Android device.
+  - Import `.veilvpn.json`, `.conf`, or `veiltls://` files via Android's Storage Access Framework (zero storage permissions needed).
+
+### Desktop App for Windows & Ubuntu Linux (`desktop/`)
+- **Single-binary Go (`CGO_ENABLED=0`) app** with native **WireGuard** (`golang.zx2c4.com/wireguard`) and **VeilTLS (HTTPS/443)** tunnels, embedded Material 3 dark desktop UI (launched in a dedicated app window on a strict loopback-only CSPRNG-authenticated server with CSRF & DNS-rebinding protection), plus full CLI support (`veilvpn gui`, `up`, `list`, `import`, `export`, `keygen`).
+- **Port-Based Routing (Linux & Windows)**:
+  - **Only Selected Ports**: Route ONLY outbound traffic matching configured destination ports (e.g. `tcp/22` for SSH, `tcp/3389` for RDP, `udp/53`, or ranges like `tcp/8000-8080`) through the VPN while keeping all other traffic on your local connection.
+  - **Selected Ports + Included CIDRs**: Combine split-CIDR routing with port-based VPN overrides.
+  - **Ubuntu / Linux**: Native kernel policy routing (`nftables` with `iptables` fallback, `fwmark`, dedicated routing table, and SNAT to TUN IP).
+  - **Windows 10/11**: Pure-Go Wintun packet splitter with embedded `gVisor` TCP/UDP bypass netstack bound to the physical adapter via Winsock `IP_UNICAST_IF` — zero extra kernel drivers beyond bundled signed `wintun.dll`.
+- **Portable Config Download & Import**: Download single profiles (`.veilvpn.json`, `.conf`, `.veiltls.txt`) or all profiles (`veilvpn-all-profiles.veilvpn.json`), copy to clipboard, or import directly from Android/Desktop exports.
+- **Full Feature Parity**: Exact IP/CIDR split routing, Bypass Local LAN preset, DNS routing modes (`systemd-resolved` `resolvectl` on Ubuntu, Wintun DNS on Windows), Temporary Full Route override, Trusted Wi-Fi SSID/subnet auto-pause & conditional auto-switch, VeilTLS transient 5s/60s auto-retry, and encrypted-at-rest profile storage (Windows DPAPI / Linux AES-256-GCM).
 - **Client Security**:
   - Hardware-backed Android Keystore AES-256-GCM encrypted profile storage (`0600` atomic writes, versioned GCM AAD).
   - `FLAG_SECURE` window protection (blocks screenshots & Recents thumbnail leaks of private keys).
@@ -93,6 +106,31 @@ docker compose run --rm veiltls fingerprint -cert /etc/veiltls/certs/fullchain.p
 
 ---
 
+## Building & Installing the Desktop App (Windows & Ubuntu Linux)
+
+### Ubuntu / Debian Linux
+```bash
+sudo apt install ./VeilVPN-v1.6.0-linux-amd64.deb
+# Launch "VeilVPN" from the Ubuntu Applications menu (elevates cleanly via Polkit),
+# or run from terminal:
+sudo veilvpn
+```
+
+### Windows 10 / 11 (x64)
+1. Extract `VeilVPN-v1.6.0-windows-amd64.zip` (keep `wintun.dll` next to `VeilVPN.exe`).
+2. Double-click `Start-VeilVPN-Admin.bat` (or right-click `VeilVPN.exe` → **Run as administrator**).
+
+### Building Desktop Packages from Source
+```bash
+./desktop/packaging/build-release.sh 1.6.0
+# Outputs to dist/v1.6.0/:
+#   VeilVPN-v1.6.0-linux-amd64.deb
+#   VeilVPN-v1.6.0-linux-amd64.tar.gz
+#   VeilVPN-v1.6.0-windows-amd64.zip
+```
+
+---
+
 ## Building the Native Android App
 
 Requires JDK 17 and Android SDK (API 35, minSdk 29 / Android 10+).
@@ -120,6 +158,10 @@ RELEASE_KEY_PASSWORD=... \
 
 ```
 ├── docs/PROTOCOL.md            # Formal VeilTLS v1 cryptographic & wire protocol spec
+├── desktop/                    # Cross-platform Go Desktop App (Windows x64 & Ubuntu Linux x64)
+│   ├── cmd/veilvpn/            # Desktop GUI & CLI entrypoint
+│   ├── internal/               # model, routing (CIDR + Port rules), crypto, configio, store, tunnel, ui
+│   └── packaging/              # Ubuntu .deb, Polkit policy, Windows Admin launcher & build-release.sh
 ├── server/                     # Hardened Go HTTPS/443 VPN server + Docker Compose
 │   ├── cmd/veiltls-server/     # CLI: serve, keygen, gen-psk, fingerprint, healthcheck, version
 │   ├── internal/               # config, crypto, decoy, netfilter, privdrop, ratelimit, server, tun

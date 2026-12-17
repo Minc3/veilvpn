@@ -22,8 +22,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Https
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Public
@@ -64,6 +67,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.veilvpn.android.data.ConfigExporter
+import com.veilvpn.android.data.ExportFormat
 import com.veilvpn.android.model.AppRoutingMode
 import com.veilvpn.android.model.ConnectionStatus
 import com.veilvpn.android.model.DnsRoutingMode
@@ -82,13 +87,19 @@ fun HomeScreen(
     onToggleFullRoute: (Boolean) -> Unit,
     onAddProfile: (VpnType) -> Unit,
     onScanWireGuardQr: () -> Unit,
-    onImportWireGuardConf: (String, String) -> Result<VpnProfile>,
+    onImportConfigFile: () -> Unit,
+    onImportConfigText: (String, String, (Result<List<VpnProfile>>) -> Unit) -> Unit,
+    onExportProfile: (VpnProfile, ExportFormat) -> Unit,
+    onExportAllProfiles: (List<VpnProfile>) -> Unit,
+    onCopySensitiveConfig: (String, String) -> Unit,
     onEditProfile: (VpnProfile) -> Unit,
     onDeleteProfile: (VpnProfile) -> Unit,
     onSetDefaultProfile: (VpnProfile) -> Unit
 ) {
     var showAddMenu by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
+    var exportCandidate by remember { mutableStateOf<VpnProfile?>(null) }
+    var showExportAllDialog by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<VpnProfile?>(null) }
     val defaultProfile = remember(profiles) {
         profiles.firstOrNull { it.isDefault } ?: profiles.firstOrNull()
@@ -112,6 +123,16 @@ fun HomeScreen(
                                 "WireGuard + HTTPS/443 Stealth",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    if (profiles.isNotEmpty()) {
+                        IconButton(onClick = { showExportAllDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = "Download All Configs"
                             )
                         }
                     }
@@ -149,7 +170,15 @@ fun HomeScreen(
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Import WireGuard .conf") },
+                        text = { Text("Import Config File (.json / .conf)") },
+                        leadingIcon = { Icon(Icons.Default.FileOpen, contentDescription = null) },
+                        onClick = {
+                            showAddMenu = false
+                            onImportConfigFile()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Paste Config / URI") },
                         leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
                         onClick = {
                             showAddMenu = false
@@ -233,6 +262,7 @@ fun HomeScreen(
                             if (isActive || isAutoSwitchedPrimary) onDisconnect() else onConnect(profile)
                         },
                         onSetDefault = { onSetDefaultProfile(profile) },
+                        onExport = { exportCandidate = profile },
                         onEdit = { onEditProfile(profile) },
                         onDelete = { deleteCandidate = profile }
                     )
@@ -244,9 +274,50 @@ fun HomeScreen(
     }
 
     if (showImportDialog) {
-        ImportWireGuardDialog(
-            onImport = { name, conf -> onImportWireGuardConf(name, conf) },
+        ImportConfigDialog(
+            onImport = { name, text, cb -> onImportConfigText(name, text, cb) },
             onDismiss = { showImportDialog = false }
+        )
+    }
+
+    exportCandidate?.let { candidate ->
+        ExportConfigDialog(
+            profile = candidate,
+            onDownload = { format ->
+                exportCandidate = null
+                onExportProfile(candidate, format)
+            },
+            onCopyStandard = { label, text ->
+                exportCandidate = null
+                onCopySensitiveConfig(label, text)
+            },
+            onDismiss = { exportCandidate = null }
+        )
+    }
+
+    if (showExportAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportAllDialog = false },
+            title = { Text("Download All Configs?") },
+            text = {
+                Text(
+                    "Export all ${profiles.size} VPN profiles to a portable .veilvpn.json file for VeilVPN on Windows, Linux (Ubuntu), or Android.\n\n" +
+                        "Warning: The exported file contains unencrypted private keys. Transfer it securely and delete it once imported."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showExportAllDialog = false
+                    onExportAllProfiles(profiles)
+                }) {
+                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Download Bundle")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExportAllDialog = false }) { Text("Cancel") }
+            }
         )
     }
 
@@ -519,6 +590,7 @@ private fun ProfileCard(
     switchTargetName: String?,
     onToggle: () -> Unit,
     onSetDefault: () -> Unit,
+    onExport: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -568,6 +640,9 @@ private fun ProfileCard(
                             contentDescription = if (profile.isDefault) "Default profile" else "Set as default",
                             tint = if (profile.isDefault) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                    IconButton(onClick = onExport) {
+                        Icon(Icons.Default.Download, contentDescription = "Download Config")
                     }
                     IconButton(onClick = onEdit) {
                         Icon(Icons.Default.Edit, contentDescription = "Edit")
@@ -658,37 +733,116 @@ private fun EmptyProfilesCard(
 }
 
 @Composable
-private fun ImportWireGuardDialog(
-    onImport: (String, String) -> Result<VpnProfile>,
+private fun ExportConfigDialog(
+    profile: VpnProfile,
+    onDownload: (ExportFormat) -> Unit,
+    onCopyStandard: (String, String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var name by remember { mutableStateOf("WireGuard Tunnel") }
-    var confText by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
+    val isWireGuard = profile.type == VpnType.WIREGUARD
+    val standardFormat = if (isWireGuard) ExportFormat.WIREGUARD_CONF else ExportFormat.VEILTLS_URI
+    val standardLabel = if (isWireGuard) "WireGuard .conf" else "VeilTLS URI (.veiltls.txt)"
+    var copyError by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Import WireGuard .conf") },
+        title = { Text("Download Config") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Export \"${profile.name}\" to easily copy it to VeilVPN on Windows, Ubuntu Linux, or another device.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Warning: Exported configs contain your private keys in plaintext. Transfer securely and delete temporary files after import.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFF59E0B)
+                )
+                Button(
+                    onClick = { onDownload(ExportFormat.VEILVPN_BUNDLE) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Download VeilVPN (.veilvpn.json)")
+                }
+                OutlinedButton(
+                    onClick = { onDownload(standardFormat) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Download $standardLabel")
+                }
+                OutlinedButton(
+                    onClick = {
+                        val res = runCatching {
+                            if (isWireGuard) {
+                                ConfigExporter.exportWireGuardConf(profile)
+                            } else {
+                                ConfigExporter.exportVeilTlsUri(profile)
+                            }
+                        }
+                        res.onSuccess { text ->
+                            onCopyStandard(standardLabel, text)
+                        }.onFailure { err ->
+                            copyError = err.message ?: "Failed to format config"
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Copy $standardLabel")
+                }
+                copyError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+private fun ImportConfigDialog(
+    onImport: (String, String, (Result<List<VpnProfile>>) -> Unit) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var name by remember { mutableStateOf("Imported VPN") }
+    var rawText by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var importing by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = { if (!importing) onDismiss() },
+        title = { Text("Paste Config / URI") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Profile Name") },
+                    label = { Text("Profile Name (for WireGuard .conf)") },
                     singleLine = true,
+                    enabled = !importing,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = confText,
+                    value = rawText,
                     onValueChange = {
-                        confText = it
+                        rawText = it
                         error = null
                     },
-                    label = { Text("Paste [Interface] / [Peer] config") },
+                    label = { Text("Paste .veilvpn.json, veiltls:// URI, or WireGuard .conf") },
                     keyboardOptions = KeyboardOptions(
                         autoCorrectEnabled = false,
                         keyboardType = KeyboardType.Password
                     ),
+                    enabled = !importing,
                     minLines = 6,
                     maxLines = 10,
                     modifier = Modifier.fillMaxWidth()
@@ -699,17 +853,24 @@ private fun ImportWireGuardDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val res = onImport(name, confText)
-                if (res.isSuccess) {
-                    onDismiss()
-                } else {
-                    error = res.exceptionOrNull()?.message ?: "Invalid WireGuard config"
+            TextButton(
+                enabled = !importing,
+                onClick = {
+                    importing = true
+                    error = null
+                    onImport(name, rawText) { res ->
+                        importing = false
+                        if (res.isSuccess) {
+                            onDismiss()
+                        } else {
+                            error = res.exceptionOrNull()?.message ?: "Invalid configuration"
+                        }
+                    }
                 }
-            }) { Text("Import") }
+            ) { Text(if (importing) "Importing…" else "Import") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(enabled = !importing, onClick = onDismiss) { Text("Cancel") }
         }
     )
 }

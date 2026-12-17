@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>VeilVPN</vendor>
+  <vendor_url>https://github.com/Minc3/veilvpn</vendor_url>
+  <action id="com.veilvpn.desktop.pkexec">
+    <description>Run VeilVPN with network privileges</description>
+    <message>Authentication is required to configure VPN tunnels, routes, and DNS with VeilVPN</message>
+    <icon_name>veilvpn</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/veilvpn</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>
