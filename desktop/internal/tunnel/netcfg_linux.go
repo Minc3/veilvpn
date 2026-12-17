@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -16,22 +17,31 @@ import (
 	"syscall"
 
 	"github.com/Minc3/veilvpn/desktop/internal/routing"
+	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
 const (
-	linuxPortRouteTable = "51822"
-	linuxPortFwMark     = "0x5645"
-	linuxNftTable       = "veilvpn_ports"
-	linuxNftV6Table     = "veilvpn_ports_v6"
-	linuxIptChain       = "VEILVPN_PORTS"
+	linuxPortRouteTable   = "51822"
+	linuxPortFwMark       = "0x5645"
+	linuxBypassRouteTable = "51823"
+	linuxBypassFwMark     = "0x5646"
+	linuxBypassFwMarkNum  = 0x5646
+	linuxNftTable         = "veilvpn_ports"
+	linuxNftV6Table       = "veilvpn_ports_v6"
+	linuxIptChain         = "VEILVPN_PORTS"
+	linuxIptV6Chain       = "VEILVPN_PORTS_V6"
+	linuxIptNatChain      = "VEILVPN_NAT"
+	linuxIptMssChain      = "VEILVPN_MSS"
+	linuxIptMssInChain    = "VEILVPN_MSS_IN"
 )
 
 type physicalNet struct {
-	GatewayIP     string
-	IfaceName     string
-	LocalIPs      []string
-	LocalSubnets  []routing.IPv4Cidr
+	GatewayIP       string
+	IfaceName       string
+	LocalIPs        []string
+	LocalSubnets    []routing.IPv4Cidr
+	AllLocalSubnets []routing.IPv4Cidr
 }
 
 func (p physicalNet) isOnLinkIPv4(ipStr string) bool {
@@ -48,16 +58,29 @@ func (p physicalNet) isOnLinkIPv4(ipStr string) bool {
 }
 
 func (p physicalNet) dialControl() DialControlFunc {
-	if p.IfaceName == "" {
-		return nil
-	}
 	iface := p.IfaceName
 	return func(network, address string, c syscall.RawConn) error {
 		return c.Control(func(fd uintptr) {
-			// Best-effort SO_BINDTODEVICE so tunnel traffic always exits via the physical interface.
-			_ = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, iface)
+			// Mark the VPN client's own outer transport socket with linuxBypassFwMarkNum so
+			// policy routing & nftables/iptables NEVER mark or loop outer VPN traffic — even when
+			// port-based routing routes other ports (e.g. SSH TCP/22) to the same server IP!
+			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, linuxBypassFwMarkNum)
+			if iface != "" {
+				_ = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, iface)
+			}
 		})
 	}
+}
+
+func (p physicalNet) localTCPAddr() net.Addr { return nil }
+func (p physicalNet) localUDPAddr() net.Addr { return nil }
+func (p physicalNet) isSocketBound() bool    { return p.IfaceName != "" }
+
+func linuxWireGuardFwMark() uint32 { return linuxBypassFwMarkNum }
+
+func bindWireGuardToPhysical(_ conn.Bind, _ physicalNet, _ bool) bool {
+	// WireGuard on Linux sets SO_MARK via UAPI fwmark=linuxBypassFwMarkNum.
+	return true
 }
 
 // IsPrivileged returns true when running as root OR with effective CAP_NET_ADMIN.
@@ -110,22 +133,30 @@ func detectPhysicalNet() (physicalNet, error) {
 		if len(fields) == 0 {
 			continue
 		}
+		var gw, dev string
 		for i := 0; i < len(fields)-1; i++ {
-			if fields[i] == "via" && phys.GatewayIP == "" {
-				phys.GatewayIP = fields[i+1]
+			if fields[i] == "via" && gw == "" {
+				gw = fields[i+1]
 			}
-			if fields[i] == "dev" && phys.IfaceName == "" {
-				phys.IfaceName = fields[i+1]
+			if fields[i] == "dev" && dev == "" {
+				dev = fields[i+1]
 			}
 		}
-		if phys.IfaceName != "" {
-			break
+		if dev == "" || strings.HasPrefix(strings.ToLower(dev), "veil") {
+			continue
 		}
+		phys.GatewayIP = gw
+		phys.IfaceName = dev
+		break
 	}
 	if phys.IfaceName == "" {
 		return physicalNet{}, errors.New("no active IPv4 default network interface found")
 	}
 	phys.LocalIPs, phys.LocalSubnets = readInterfaceIPv4s(phys.IfaceName)
+	phys.AllLocalSubnets = readAllLocalIPv4Subnets()
+	if len(phys.AllLocalSubnets) == 0 {
+		phys.AllLocalSubnets = phys.LocalSubnets
+	}
 	return phys, nil
 }
 
@@ -138,6 +169,7 @@ type osNetConfig struct {
 	closeOnce          sync.Once
 	tunName            string
 	phys               physicalNet
+	addedBypassTable   bool
 	addedServerRoutes  []pinnedLinuxRoute
 	addedVpnRoutes     []string
 	addedIPv6Sinkhole  bool
@@ -174,7 +206,36 @@ func applyOSNetworkConfig(plan netPlan, _ tun.Device) (*osNetConfig, error) {
 		return cleanupOnErr(fmt.Errorf("assign TUN IP %s: %w", addrCIDR, err))
 	}
 
-	// 2. Pin VPN server IPv4 addresses via the physical interface (omit 'via' for on-link LAN servers)
+	// 2. Install dedicated bypass policy routing table (fwmark 0x5646 -> table 51823, pref 90)
+	//    so VeilVPN's own outer VeilTLS/WireGuard transport ALWAYS exits via the physical NIC.
+	nc.addedBypassTable = true
+	_ = runCmd("ip", "-4", "route", "flush", "table", linuxBypassRouteTable)
+	defBypassArgs := []string{"-4", "route", "replace", "default"}
+	if plan.Phys.GatewayIP != "" {
+		defBypassArgs = append(defBypassArgs, "via", plan.Phys.GatewayIP)
+	}
+	defBypassArgs = append(defBypassArgs, "dev", plan.Phys.IfaceName, "table", linuxBypassRouteTable)
+	if err := runCmd("ip", defBypassArgs...); err != nil {
+		return cleanupOnErr(fmt.Errorf("add bypass default route: %w", err))
+	}
+	for _, sip := range plan.ServerV4s {
+		onLink := plan.Phys.isOnLinkIPv4(sip)
+		bArgs := []string{"-4", "route", "replace", sip + "/32"}
+		if !onLink && plan.Phys.GatewayIP != "" {
+			bArgs = append(bArgs, "via", plan.Phys.GatewayIP)
+		}
+		bArgs = append(bArgs, "dev", plan.Phys.IfaceName, "table", linuxBypassRouteTable)
+		_ = runCmd("ip", bArgs...)
+	}
+	_ = runCmd("ip", "-4", "rule", "del", "fwmark", linuxBypassFwMark+"/0xffffffff", "lookup", linuxBypassRouteTable)
+	if err := runCmd("ip", "-4", "rule", "add", "fwmark", linuxBypassFwMark+"/0xffffffff", "lookup", linuxBypassRouteTable, "pref", "90"); err != nil {
+		return cleanupOnErr(fmt.Errorf("add bypass ip rule: %w", err))
+	}
+
+	// 3. Pin VPN server IPv4 addresses in main via physical interface so strict rp_filter=1 on
+	//    the physical NIC always accepts incoming VeilTLS/WireGuard replies.
+	//    (In port-routing mode, ip rule pref 100 fwmark 0x5645 runs BEFORE main pref 32766, so
+	//    SSH tcp/22 to the VPN server IP STILL routes cleanly over the VPN!)
 	for _, sip := range plan.ServerV4s {
 		onLink := plan.Phys.isOnLinkIPv4(sip)
 		args := []string{"-4", "route", "replace", sip + "/32"}
@@ -188,30 +249,35 @@ func applyOSNetworkConfig(plan netPlan, _ tun.Device) (*osNetConfig, error) {
 		nc.addedServerRoutes = append(nc.addedServerRoutes, pinnedLinuxRoute{cidr: sip + "/32", onLink: onLink})
 	}
 
-	// 3. Install effective VPN routes
+	// 4. Install effective VPN routes with explicit `src <plan.LocalIP>` so Linux always picks
+	//    the TUN's assigned IPv4 source address (preventing source-IP mismatch drops).
 	for _, c := range plan.EffectiveCIDRs {
 		cidr := c.String()
-		if err := runCmd("ip", "-4", "route", "replace", cidr, "dev", plan.TunName); err != nil {
+		if err := runCmd("ip", "-4", "route", "replace", cidr, "dev", plan.TunName, "src", plan.LocalIP); err != nil {
 			return cleanupOnErr(fmt.Errorf("add VPN route %s: %w", cidr, err))
 		}
 		nc.addedVpnRoutes = append(nc.addedVpnRoutes, cidr)
 	}
 
-	// 4. Full-tunnel IPv6 leak sinkhole (when server is IPv4-only and full tunnel is active)
+	// 5. Full-tunnel IPv6 leak sinkhole (when server is IPv4-only and full tunnel is active)
 	if plan.IsFullTunnel && len(plan.ServerV6s) == 0 {
 		_ = runCmd("ip", "-6", "route", "replace", "blackhole", "::/1")
 		_ = runCmd("ip", "-6", "route", "replace", "blackhole", "8000::/1")
 		nc.addedIPv6Sinkhole = true
 	}
 
-	// 5. Kernel policy-based Port Routing (fwmark + routing table + SNAT to TUN IP)
+	// 6. Kernel policy-based Port Routing (fwmark + routing table + bidirectional TCP MSS clamp + SNAT)
 	if plan.PortRoutingActive {
 		if err := nc.installLinuxPortRouting(plan); err != nil {
 			return cleanupOnErr(fmt.Errorf("configure Linux port-based routing: %w", err))
 		}
+	} else {
+		// Defensively purge any stale port-routing rules left behind by an unclean crash
+		// so non-port-routing connections can never be hijacked or SNATed to an old TUN IP.
+		cleanupStaleLinuxPortRouting()
 	}
 
-	// 6. Configure DNS (systemd-resolved resolvectl on Ubuntu, fallback to /etc/resolv.conf)
+	// 7. Configure DNS (systemd-resolved resolvectl on Ubuntu, fallback to /etc/resolv.conf)
 	if plan.DNSOverVPN && len(plan.DNSServers) > 0 {
 		if err := nc.applyLinuxDNS(plan); err != nil {
 			return cleanupOnErr(fmt.Errorf("configure DNS: %w", err))
@@ -227,7 +293,7 @@ func (nc *osNetConfig) installLinuxPortRouting(plan netPlan) error {
 	_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+plan.TunName+"/rp_filter", []byte("2\n"), 0o644)
 
 	nc.addedPolicyRouting = true
-	if err := runCmd("ip", "-4", "route", "replace", "default", "dev", plan.TunName, "table", linuxPortRouteTable); err != nil {
+	if err := runCmd("ip", "-4", "route", "replace", "default", "dev", plan.TunName, "src", plan.LocalIP, "table", linuxPortRouteTable); err != nil {
 		return fmt.Errorf("add policy route table: %w", err)
 	}
 	_ = runCmd("ip", "-4", "rule", "del", "fwmark", linuxPortFwMark+"/0xffffffff", "lookup", linuxPortRouteTable)
@@ -236,30 +302,114 @@ func (nc *osNetConfig) installLinuxPortRouting(plan netPlan) error {
 	}
 
 	// Prefer nftables (standard on Ubuntu 20.04+), fallback to iptables
+	var nftErr error
 	if _, err := exec.LookPath("nft"); err == nil {
 		if err := nc.applyNftPortRules(plan); err == nil {
 			return nil
+		} else {
+			nftErr = err
+			log.Printf("[veilvpn] nftables port-routing setup failed (%v); falling back to iptables", err)
 		}
 	}
 	if _, err := exec.LookPath("iptables"); err == nil {
-		return nc.applyIptablesPortRules(plan)
+		if err := nc.applyIptablesPortRules(plan); err != nil {
+			if nftErr != nil {
+				return fmt.Errorf("nft failed (%v) and iptables failed (%w)", nftErr, err)
+			}
+			return err
+		}
+		return nil
+	}
+	if nftErr != nil {
+		return nftErr
 	}
 	return errors.New("neither nft nor iptables found; install nftables or iptables for port-based routing on Linux")
 }
 
-func (nc *osNetConfig) applyNftPortRules(plan netPlan) error {
+func cleanupStaleLinuxPortRouting() {
 	_ = runCmd("nft", "delete", "table", "ip", linuxNftTable)
 	_ = runCmd("nft", "delete", "table", "ip6", linuxNftV6Table)
+	_ = runCmd("ip", "-4", "rule", "del", "fwmark", linuxPortFwMark+"/0xffffffff", "lookup", linuxPortRouteTable)
+	_ = runCmd("ip", "-4", "route", "flush", "table", linuxPortRouteTable)
+	_ = runCmd("iptables", "-t", "mangle", "-D", "OUTPUT", "-j", linuxIptChain)
+	_ = runCmd("iptables", "-t", "mangle", "-F", linuxIptChain)
+	_ = runCmd("iptables", "-t", "mangle", "-X", linuxIptChain)
+	_ = runCmd("iptables", "-t", "mangle", "-D", "POSTROUTING", "-j", linuxIptMssChain)
+	_ = runCmd("iptables", "-t", "mangle", "-F", linuxIptMssChain)
+	_ = runCmd("iptables", "-t", "mangle", "-X", linuxIptMssChain)
+	_ = runCmd("iptables", "-t", "mangle", "-D", "INPUT", "-j", linuxIptMssInChain)
+	_ = runCmd("iptables", "-t", "mangle", "-F", linuxIptMssInChain)
+	_ = runCmd("iptables", "-t", "mangle", "-X", linuxIptMssInChain)
+	_ = runCmd("iptables", "-t", "nat", "-D", "POSTROUTING", "-j", linuxIptNatChain)
+	_ = runCmd("iptables", "-t", "nat", "-F", linuxIptNatChain)
+	_ = runCmd("iptables", "-t", "nat", "-X", linuxIptNatChain)
+	_ = runCmd("ip6tables", "-t", "filter", "-D", "OUTPUT", "-j", linuxIptV6Chain)
+	_ = runCmd("ip6tables", "-t", "filter", "-F", linuxIptV6Chain)
+	_ = runCmd("ip6tables", "-t", "filter", "-X", linuxIptV6Chain)
+}
 
-	// Use `table ip` (IPv4) for universal compatibility across Ubuntu 20.04 (kernel 5.4) through 26.04+
+// computeLocalSubnetExemptions returns the exact set of directly-connected local LAN / bridge
+// CIDRs that should remain local during port-based routing, subtracting ONLY any IncludedCIDRs
+// that are same-or-more-specific than each local subnet (so including 10.0.0.0/8 keeps 10.1.1.0/24
+// local, and including a single host 10.1.1.50/32 only routes that host without hijacking the rest of the LAN).
+func computeLocalSubnetExemptions(localSubnets, rawIncluded []routing.IPv4Cidr) []routing.IPv4Cidr {
+	var out []routing.IPv4Cidr
+	for _, localSub := range routing.Coalesce(localSubnets) {
+		if localSub.PrefixLen <= 0 || localSub.PrefixLen > 32 {
+			continue
+		}
+		var moreSpecific []routing.IPv4Cidr
+		for _, inc := range rawIncluded {
+			if inc.PrefixLen >= localSub.PrefixLen && localSub.Contains(inc) {
+				moreSpecific = append(moreSpecific, inc)
+			}
+		}
+		rem := routing.ComputeEffectiveRoutes([]routing.IPv4Cidr{localSub}, moreSpecific, nil)
+		out = append(out, rem...)
+	}
+	return routing.Coalesce(out)
+}
+
+func computeClampedMSS(mtu int) int {
+	mss := mtu - 40
+	if mss < 536 {
+		mss = 536
+	}
+	if mss > 1460 {
+		mss = 1460
+	}
+	return mss
+}
+
+func buildNftPortRulesScript(plan netPlan) string {
+	mss := computeClampedMSS(plan.MTU)
 	var script strings.Builder
 	fmt.Fprintf(&script, "table ip %s {\n", linuxNftTable)
 	script.WriteString("  chain output {\n")
-	script.WriteString("    type route hook output priority mangle; policy accept;\n")
+	script.WriteString("    type route hook output priority -150; policy accept;\n")
 	script.WriteString("    oifname \"lo\" return\n")
 	script.WriteString("    ip daddr 127.0.0.0/8 return\n")
+	fmt.Fprintf(&script, "    meta mark %s return\n", linuxBypassFwMark)
+	// Exempt ONLY the VPN client's outer transport port on the server IP, NOT all ports,
+	// so SSH (tcp/22) to the VPN server's IP routes cleanly through the VPN!
 	for _, sip := range plan.ServerV4s {
-		fmt.Fprintf(&script, "    ip daddr %s return\n", sip)
+		switch {
+		case plan.ServerProto == 6 && plan.ServerPort > 0:
+			fmt.Fprintf(&script, "    ip daddr %s tcp dport %d return\n", sip, plan.ServerPort)
+		case plan.ServerProto == 17 && plan.ServerPort > 0:
+			fmt.Fprintf(&script, "    ip daddr %s udp dport %d return\n", sip, plan.ServerPort)
+		default:
+			fmt.Fprintf(&script, "    ip daddr %s return\n", sip)
+		}
+	}
+	// Preserve directly connected local LAN / secondary NIC / Docker bridge subnets
+	// (subtracting only same-or-more-specific IncludedCIDRs).
+	localSubs := plan.Phys.AllLocalSubnets
+	if len(localSubs) == 0 {
+		localSubs = plan.Phys.LocalSubnets
+	}
+	for _, sub := range computeLocalSubnetExemptions(localSubs, plan.RawIncludedCIDRs) {
+		fmt.Fprintf(&script, "    ip daddr %s return\n", sub.String())
 	}
 	for _, exc := range plan.ExcludedCIDRs {
 		fmt.Fprintf(&script, "    ip daddr %s return\n", exc.String())
@@ -277,14 +427,66 @@ func (nc *osNetConfig) applyNftPortRules(plan netPlan) error {
 		}
 	}
 	script.WriteString("  }\n")
+	// Clamp TCP SYN MSS in BOTH directions on the TUN interface:
+	// - postrouting_mss (oifname): clamps outbound SYN so remote->client segments fit tunnel MTU.
+	// - input_mss (iifname): clamps inbound SYN-ACK so local Linux TCP (whose sk_dst_cache still
+	//   points to the 1500-MTU physical NIC before fwmark rerouting) caps tp->mss_cache to tunnel MTU,
+	//   preventing >MTU OpenSSH post-quantum KEXINIT / scp / git push packets from dropping or fragmenting!
+	script.WriteString("  chain postrouting_mss {\n")
+	script.WriteString("    type filter hook postrouting priority -150; policy accept;\n")
+	fmt.Fprintf(&script, "    oifname %q tcp flags & (syn | rst) == syn tcp option maxseg size > %d tcp option maxseg size set %d\n", plan.TunName, mss, mss)
+	script.WriteString("  }\n")
+	script.WriteString("  chain input_mss {\n")
+	script.WriteString("    type filter hook input priority -150; policy accept;\n")
+	fmt.Fprintf(&script, "    iifname %q tcp flags & (syn | rst) == syn tcp option maxseg size > %d tcp option maxseg size set %d\n", plan.TunName, mss, mss)
+	script.WriteString("  }\n")
+	// Run SNAT at priority 90 (strictly BEFORE Docker/UFW iptables-nft srcnat at priority 100)
+	// and rewrite ANY packet leaving the TUN whose source IP != assigned TUN IP.
 	script.WriteString("  chain postrouting {\n")
-	script.WriteString("    type nat hook postrouting priority srcnat; policy accept;\n")
-	fmt.Fprintf(&script, "    oifname %q meta mark %s snat to %s\n", plan.TunName, linuxPortFwMark, plan.LocalIP)
+	script.WriteString("    type nat hook postrouting priority 90; policy accept;\n")
+	fmt.Fprintf(&script, "    oifname %q ip saddr != %s snat to %s\n", plan.TunName, plan.LocalIP, plan.LocalIP)
 	script.WriteString("  }\n")
 	script.WriteString("}\n")
+	return script.String()
+}
 
+func buildNftV6PortRulesScript(plan netPlan) string {
+	var v6 strings.Builder
+	fmt.Fprintf(&v6, "table ip6 %s {\n", linuxNftV6Table)
+	v6.WriteString("  chain output {\n")
+	v6.WriteString("    type filter hook output priority filter; policy accept;\n")
+	v6.WriteString("    oifname \"lo\" return\n")
+	v6.WriteString("    ip6 daddr ::1 return\n")
+	v6.WriteString("    ip6 daddr fe80::/10 return\n")
+	v6.WriteString("    ip6 daddr ff02::/16 return\n")
+	fmt.Fprintf(&v6, "    meta mark %s return\n", linuxBypassFwMark)
+	for _, pr := range plan.PortRules {
+		portExpr := strconv.Itoa(int(pr.StartPort))
+		if pr.EndPort != pr.StartPort {
+			portExpr = fmt.Sprintf("%d-%d", pr.StartPort, pr.EndPort)
+		}
+		if pr.Proto == routing.ProtoTCP || pr.Proto == routing.ProtoBoth {
+			fmt.Fprintf(&v6, "    tcp dport %s reject with icmpv6 type admin-prohibited\n", portExpr)
+		}
+		if pr.Proto == routing.ProtoUDP || pr.Proto == routing.ProtoBoth {
+			fmt.Fprintf(&v6, "    udp dport %s reject with icmpv6 type admin-prohibited\n", portExpr)
+		}
+	}
+	v6.WriteString("  }\n}\n")
+	return v6.String()
+}
+
+func (nc *osNetConfig) applyNftPortRules(plan netPlan) error {
+	_ = runCmd("nft", "delete", "table", "ip", linuxNftTable)
+	_ = runCmd("nft", "delete", "table", "ip6", linuxNftV6Table)
+	// Purge any leftover iptables fallback chains from an earlier crashed session so they cannot coexist with nft.
+	if runCmd("iptables", "-t", "mangle", "-S", linuxIptChain) == nil || runCmd("iptables", "-t", "nat", "-S", linuxIptNatChain) == nil {
+		nc.cleanupIptablesPortRules()
+	}
+
+	script := buildNftPortRulesScript(plan)
 	cmd := exec.Command("nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(script.String())
+	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("nft apply: %v (%s)", err, strings.TrimSpace(string(out)))
@@ -294,29 +496,12 @@ func (nc *osNetConfig) applyNftPortRules(plan netPlan) error {
 	// Prevent silent IPv6 bypass for routed ports on dual-stack hosts: rejecting outbound IPv6 on those
 	// ports makes SSH/browsers immediately fall back via Happy Eyeballs to IPv4 over the VPN!
 	if len(plan.ServerV6s) == 0 {
-		var v6 strings.Builder
-		fmt.Fprintf(&v6, "table ip6 %s {\n", linuxNftV6Table)
-		v6.WriteString("  chain output {\n")
-		v6.WriteString("    type filter hook output priority filter; policy accept;\n")
-		v6.WriteString("    oifname \"lo\" return\n")
-		v6.WriteString("    ip6 daddr ::1 return\n")
-		for _, pr := range plan.PortRules {
-			portExpr := strconv.Itoa(int(pr.StartPort))
-			if pr.EndPort != pr.StartPort {
-				portExpr = fmt.Sprintf("%d-%d", pr.StartPort, pr.EndPort)
-			}
-			if pr.Proto == routing.ProtoTCP || pr.Proto == routing.ProtoBoth {
-				fmt.Fprintf(&v6, "    tcp dport %s reject with icmpv6 type adm-prohibited\n", portExpr)
-			}
-			if pr.Proto == routing.ProtoUDP || pr.Proto == routing.ProtoBoth {
-				fmt.Fprintf(&v6, "    udp dport %s reject with icmpv6 type adm-prohibited\n", portExpr)
-			}
-		}
-		v6.WriteString("  }\n}\n")
 		cmd6 := exec.Command("nft", "-f", "-")
-		cmd6.Stdin = strings.NewReader(v6.String())
-		if err := cmd6.Run(); err == nil {
+		cmd6.Stdin = strings.NewReader(buildNftV6PortRulesScript(plan))
+		if out6, err := cmd6.CombinedOutput(); err == nil {
 			nc.nftV6Applied = true
+		} else {
+			log.Printf("[veilvpn] nftables IPv6 port-guard apply failed: %v (%s)", err, strings.TrimSpace(string(out6)))
 		}
 	}
 	return nil
@@ -325,6 +510,9 @@ func (nc *osNetConfig) applyNftPortRules(plan netPlan) error {
 func (nc *osNetConfig) applyIptablesPortRules(plan netPlan) error {
 	nc.cleanupIptablesPortRules()
 	nc.iptablesDirty = true
+	mssVal := computeClampedMSS(plan.MTU)
+	mss := strconv.Itoa(mssVal)
+	mssMatch := fmt.Sprintf("%d:65535", mssVal+1)
 
 	if err := runCmd("iptables", "-t", "mangle", "-N", linuxIptChain); err != nil {
 		return err
@@ -332,9 +520,32 @@ func (nc *osNetConfig) applyIptablesPortRules(plan netPlan) error {
 	if err := runCmd("iptables", "-t", "mangle", "-A", linuxIptChain, "-o", "lo", "-j", "RETURN"); err != nil {
 		return err
 	}
-	_ = runCmd("iptables", "-t", "mangle", "-A", linuxIptChain, "-d", "127.0.0.0/8", "-j", "RETURN")
+	if err := runCmd("iptables", "-t", "mangle", "-A", linuxIptChain, "-d", "127.0.0.0/8", "-j", "RETURN"); err != nil {
+		return err
+	}
+	if err := runCmd("iptables", "-t", "mangle", "-A", linuxIptChain, "-m", "mark", "--mark", linuxBypassFwMark, "-j", "RETURN"); err != nil {
+		return err
+	}
 	for _, sip := range plan.ServerV4s {
-		_ = runCmd("iptables", "-t", "mangle", "-A", linuxIptChain, "-d", sip+"/32", "-j", "RETURN")
+		var sErr error
+		switch {
+		case plan.ServerProto == 6 && plan.ServerPort > 0:
+			sErr = runCmd("iptables", "-t", "mangle", "-A", linuxIptChain, "-d", sip+"/32", "-p", "tcp", "--dport", strconv.Itoa(int(plan.ServerPort)), "-j", "RETURN")
+		case plan.ServerProto == 17 && plan.ServerPort > 0:
+			sErr = runCmd("iptables", "-t", "mangle", "-A", linuxIptChain, "-d", sip+"/32", "-p", "udp", "--dport", strconv.Itoa(int(plan.ServerPort)), "-j", "RETURN")
+		default:
+			sErr = runCmd("iptables", "-t", "mangle", "-A", linuxIptChain, "-d", sip+"/32", "-j", "RETURN")
+		}
+		if sErr != nil {
+			return fmt.Errorf("exempt VPN server transport in iptables: %w", sErr)
+		}
+	}
+	localSubs := plan.Phys.AllLocalSubnets
+	if len(localSubs) == 0 {
+		localSubs = plan.Phys.LocalSubnets
+	}
+	for _, sub := range computeLocalSubnetExemptions(localSubs, plan.RawIncludedCIDRs) {
+		_ = runCmd("iptables", "-t", "mangle", "-A", linuxIptChain, "-d", sub.String(), "-j", "RETURN")
 	}
 	for _, exc := range plan.ExcludedCIDRs {
 		_ = runCmd("iptables", "-t", "mangle", "-A", linuxIptChain, "-d", exc.String(), "-j", "RETURN")
@@ -355,11 +566,55 @@ func (nc *osNetConfig) applyIptablesPortRules(plan netPlan) error {
 			}
 		}
 	}
-	if err := runCmd("iptables", "-t", "mangle", "-A", "OUTPUT", "-j", linuxIptChain); err != nil {
+	if err := runCmd("iptables", "-t", "mangle", "-I", "OUTPUT", "1", "-j", linuxIptChain); err != nil {
 		return err
 	}
-	if err := runCmd("iptables", "-t", "nat", "-A", "POSTROUTING", "-o", plan.TunName, "-m", "mark", "--mark", linuxPortFwMark, "-j", "SNAT", "--to-source", plan.LocalIP); err != nil {
+
+	// Clamp TCP SYN MSS on TUN egress AND inbound SYN-ACK on TUN ingress (only lowering, never raising!)
+	if err := runCmd("iptables", "-t", "mangle", "-N", linuxIptMssChain); err == nil {
+		_ = runCmd("iptables", "-t", "mangle", "-A", linuxIptMssChain, "-o", plan.TunName, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-m", "tcpmss", "--mss", mssMatch, "-j", "TCPMSS", "--set-mss", mss)
+		_ = runCmd("iptables", "-t", "mangle", "-I", "POSTROUTING", "1", "-j", linuxIptMssChain)
+	}
+	if err := runCmd("iptables", "-t", "mangle", "-N", linuxIptMssInChain); err == nil {
+		_ = runCmd("iptables", "-t", "mangle", "-A", linuxIptMssInChain, "-i", plan.TunName, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-m", "tcpmss", "--mss", mssMatch, "-j", "TCPMSS", "--set-mss", mss)
+		_ = runCmd("iptables", "-t", "mangle", "-I", "INPUT", "1", "-j", linuxIptMssInChain)
+	}
+
+	// Insert dedicated SNAT chain at position 1 of POSTROUTING (strictly before Docker rules)
+	if err := runCmd("iptables", "-t", "nat", "-N", linuxIptNatChain); err != nil {
 		return err
+	}
+	if err := runCmd("iptables", "-t", "nat", "-A", linuxIptNatChain, "-o", plan.TunName, "!", "-s", plan.LocalIP, "-j", "SNAT", "--to-source", plan.LocalIP); err != nil {
+		return err
+	}
+	if err := runCmd("iptables", "-t", "nat", "-I", "POSTROUTING", "1", "-j", linuxIptNatChain); err != nil {
+		return err
+	}
+
+	// Mirror IPv6 port-bypass rejection when ip6tables is available on dual-stack hosts
+	if len(plan.ServerV6s) == 0 {
+		if _, err := exec.LookPath("ip6tables"); err == nil {
+			if runCmd("ip6tables", "-t", "filter", "-N", linuxIptV6Chain) == nil {
+				_ = runCmd("ip6tables", "-t", "filter", "-A", linuxIptV6Chain, "-o", "lo", "-j", "RETURN")
+				_ = runCmd("ip6tables", "-t", "filter", "-A", linuxIptV6Chain, "-d", "::1/128", "-j", "RETURN")
+				_ = runCmd("ip6tables", "-t", "filter", "-A", linuxIptV6Chain, "-d", "fe80::/10", "-j", "RETURN")
+				_ = runCmd("ip6tables", "-t", "filter", "-A", linuxIptV6Chain, "-d", "ff02::/16", "-j", "RETURN")
+				_ = runCmd("ip6tables", "-t", "filter", "-A", linuxIptV6Chain, "-m", "mark", "--mark", linuxBypassFwMark, "-j", "RETURN")
+				for _, pr := range plan.PortRules {
+					portArg := strconv.Itoa(int(pr.StartPort))
+					if pr.EndPort != pr.StartPort {
+						portArg = fmt.Sprintf("%d:%d", pr.StartPort, pr.EndPort)
+					}
+					if pr.Proto == routing.ProtoTCP || pr.Proto == routing.ProtoBoth {
+						_ = runCmd("ip6tables", "-t", "filter", "-A", linuxIptV6Chain, "-p", "tcp", "--dport", portArg, "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited")
+					}
+					if pr.Proto == routing.ProtoUDP || pr.Proto == routing.ProtoBoth {
+						_ = runCmd("ip6tables", "-t", "filter", "-A", linuxIptV6Chain, "-p", "udp", "--dport", portArg, "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited")
+					}
+				}
+				_ = runCmd("ip6tables", "-t", "filter", "-I", "OUTPUT", "1", "-j", linuxIptV6Chain)
+			}
+		}
 	}
 	return nil
 }
@@ -368,18 +623,22 @@ func (nc *osNetConfig) cleanupIptablesPortRules() {
 	_ = runCmd("iptables", "-t", "mangle", "-D", "OUTPUT", "-j", linuxIptChain)
 	_ = runCmd("iptables", "-t", "mangle", "-F", linuxIptChain)
 	_ = runCmd("iptables", "-t", "mangle", "-X", linuxIptChain)
-	out, err := exec.Command("iptables", "-t", "nat", "-S", "POSTROUTING").Output()
-	if err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.Contains(line, "-o "+nc.tunName+" ") && strings.Contains(line, "--mark "+linuxPortFwMark) {
-				fields := strings.Fields(line)
-				if len(fields) >= 2 && fields[0] == "-A" {
-					args := append([]string{"-t", "nat", "-D"}, fields[1:]...)
-					_ = runCmd("iptables", args...)
-				}
-			}
-		}
-	}
+
+	_ = runCmd("iptables", "-t", "mangle", "-D", "POSTROUTING", "-j", linuxIptMssChain)
+	_ = runCmd("iptables", "-t", "mangle", "-F", linuxIptMssChain)
+	_ = runCmd("iptables", "-t", "mangle", "-X", linuxIptMssChain)
+
+	_ = runCmd("iptables", "-t", "mangle", "-D", "INPUT", "-j", linuxIptMssInChain)
+	_ = runCmd("iptables", "-t", "mangle", "-F", linuxIptMssInChain)
+	_ = runCmd("iptables", "-t", "mangle", "-X", linuxIptMssInChain)
+
+	_ = runCmd("iptables", "-t", "nat", "-D", "POSTROUTING", "-j", linuxIptNatChain)
+	_ = runCmd("iptables", "-t", "nat", "-F", linuxIptNatChain)
+	_ = runCmd("iptables", "-t", "nat", "-X", linuxIptNatChain)
+
+	_ = runCmd("ip6tables", "-t", "filter", "-D", "OUTPUT", "-j", linuxIptV6Chain)
+	_ = runCmd("ip6tables", "-t", "filter", "-F", linuxIptV6Chain)
+	_ = runCmd("ip6tables", "-t", "filter", "-X", linuxIptV6Chain)
 }
 
 func (nc *osNetConfig) applyLinuxDNS(plan netPlan) error {
@@ -445,6 +704,10 @@ func (nc *osNetConfig) closeLocked() {
 		if nc.addedPolicyRouting {
 			_ = runCmd("ip", "-4", "rule", "del", "fwmark", linuxPortFwMark+"/0xffffffff", "lookup", linuxPortRouteTable)
 			_ = runCmd("ip", "-4", "route", "flush", "table", linuxPortRouteTable)
+		}
+		if nc.addedBypassTable {
+			_ = runCmd("ip", "-4", "rule", "del", "fwmark", linuxBypassFwMark+"/0xffffffff", "lookup", linuxBypassRouteTable)
+			_ = runCmd("ip", "-4", "route", "flush", "table", linuxBypassRouteTable)
 		}
 
 		if nc.usedResolvectl {
@@ -540,6 +803,25 @@ func readInterfaceIPv4s(name string) ([]string, []routing.IPv4Cidr) {
 		}
 	}
 	return ips, subnets
+}
+
+func readAllLocalIPv4Subnets() []routing.IPv4Cidr {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var subnets []routing.IPv4Cidr
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(iface.Name), "veil") {
+			continue
+		}
+		_, subs := readInterfaceIPv4s(iface.Name)
+		subnets = append(subnets, subs...)
+	}
+	return routing.Coalesce(subnets)
 }
 
 func runCmd(name string, args ...string) error {

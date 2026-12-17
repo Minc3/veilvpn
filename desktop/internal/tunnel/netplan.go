@@ -20,10 +20,14 @@ type netPlan struct {
 	MTU                   int
 	ServerV4s             []string
 	ServerV6s             []string
+	ServerProto           uint8  // 6=TCP (VeilTLS), 17=UDP (WireGuard)
+	ServerPort            uint16 // VPN server outer transport port (e.g. 443 or 51820)
+	OuterSocketBound      bool   // true when outer VPN socket is pinned to physical NIC (IP_UNICAST_IF / fwmark)
 	DNSServers            []string
 	DNSOverVPN            bool
 	DNSSummary            string
 	RouteSummary          string
+	RawIncludedCIDRs      []routing.IPv4Cidr
 	EffectiveCIDRs        []routing.IPv4Cidr
 	ExcludedCIDRs         []routing.IPv4Cidr
 	IsFullTunnel          bool
@@ -43,6 +47,9 @@ func buildNetPlan(
 	serverDefaultDNS []string,
 	serverV4s []string,
 	serverV6s []string,
+	serverProto uint8,
+	serverPort uint16,
+	outerSocketBound bool,
 	r model.RoutingConfig,
 	phys physicalNet,
 ) (netPlan, error) {
@@ -170,9 +177,17 @@ func buildNetPlan(
 			IncludedCIDRs: effectiveCIDRs,
 			ExcludedCIDRs: excCidrs,
 			ServerIPs:     serverU32,
+			ServerProto:   serverProto,
+			ServerPort:    serverPort,
 			VpnDnsIPs:     vpnDnsU32,
 			MTU:           mtu,
 		}
+	}
+
+	// In ONLY_SELECTED_PORTS mode, IncludedCidrs are inactive and must not alter local subnet exemptions.
+	var activeRawIncluded []routing.IPv4Cidr
+	if r.PortRoutingMode != model.PortRoutingOnlySelected {
+		activeRawIncluded = incCidrs
 	}
 
 	return netPlan{
@@ -182,10 +197,14 @@ func buildNetPlan(
 		MTU:                   mtu,
 		ServerV4s:             serverV4s,
 		ServerV6s:             serverV6s,
+		ServerProto:           serverProto,
+		ServerPort:            serverPort,
+		OuterSocketBound:      outerSocketBound,
 		DNSServers:            dnsServers,
 		DNSOverVPN:            dnsOverVPN,
 		DNSSummary:            dnsSummary,
 		RouteSummary:          routeSummary,
+		RawIncludedCIDRs:      activeRawIncluded,
 		EffectiveCIDRs:        effectiveCIDRs,
 		ExcludedCIDRs:         excCidrs,
 		IsFullTunnel:          isFullTunnel,

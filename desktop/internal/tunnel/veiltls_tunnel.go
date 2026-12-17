@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"strings"
@@ -39,8 +40,9 @@ type veilTlsRunner struct {
 	tunDev tun.Device
 	netCfg *osNetConfig
 
-	rxBytes atomic.Int64
-	txBytes atomic.Int64
+	rxBytes            atomic.Int64
+	txBytes            atomic.Int64
+	droppedSrcMismatch atomic.Int64
 
 	assignedIP   string
 	dnsSummary   string
@@ -98,22 +100,32 @@ func startVeilTlsTunnel(
 	// Prefer dialing IPv4 directly when available so dual-stack hosts stay on IPv4 transport
 	// with full IPv6 leak sinkholing active!
 	dialCfg := cfg
+	var localDialAddr net.Addr
 	if len(serverV4s) > 0 {
 		if strings.TrimSpace(dialCfg.SniHost) == "" {
 			dialCfg.SniHost = strings.TrimSpace(cfg.ServerHost)
 		}
 		serverV4s = []string{serverV4s[0]}
 		dialCfg.ServerHost = serverV4s[0]
+		localDialAddr = phys.localTCPAddr()
 	}
-	est, err := DialVeilTLS(parentCtx, dialCfg, phys.dialControl())
+	est, err := DialVeilTLS(parentCtx, dialCfg, phys.dialControl(), localDialAddr)
 	if err != nil {
 		return nil, err
+	}
+
+	serverPort := uint16(cfg.ServerPort)
+	if cfg.ServerPort < 1 || cfg.ServerPort > 65535 {
+		serverPort = 443
 	}
 
 	// Pin ONLY the single cryptographically authenticated peer IP actually used by the TLS socket
 	// (prevents unauthenticated extra DNS A records from creating bypass routes or skipping VPN DNS,
 	// and keeps full-tunnel IPv6 leak sinkholing active on dual-stack domains!).
 	if tcpAddr, ok := est.Conn.RemoteAddr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
+		if tcpAddr.Port > 0 && tcpAddr.Port <= 65535 {
+			serverPort = uint16(tcpAddr.Port)
+		}
 		if ip4 := tcpAddr.IP.To4(); ip4 != nil {
 			serverV4s = []string{ip4.String()}
 			serverV6s = nil
@@ -151,6 +163,9 @@ func startVeilTlsTunnel(
 		[]string{assigned.DNS.String()},
 		serverV4s,
 		serverV6s,
+		6, // TCP (VeilTLS)
+		serverPort,
+		phys.isSocketBound(),
 		effectiveRouting,
 		phys,
 	)
@@ -162,7 +177,7 @@ func startVeilTlsTunnel(
 
 	var activeTun tun.Device = rawTun
 	if plan.UseUserspacePortSplit {
-		splitTun, err := NewPortSplitTun(rawTun, plan.SplitConfig, phys.dialControl())
+		splitTun, err := NewPortSplitTun(rawTun, plan.SplitConfig, phys.dialControl(), phys.localTCPAddr(), phys.localUDPAddr())
 		if err != nil {
 			_ = rawTun.Close()
 			est.Close()
@@ -245,6 +260,11 @@ func (r *veilTlsRunner) tunToNetLoop(mtu int, assignedIP netip.Addr) {
 				continue
 			}
 			if pkt[12] != assignedBytes[0] || pkt[13] != assignedBytes[1] || pkt[14] != assignedBytes[2] || pkt[15] != assignedBytes[3] {
+				drops := r.droppedSrcMismatch.Add(1)
+				if drops == 1 || drops%1000 == 0 {
+					log.Printf("[veilvpn] dropped %d TUN packet(s) with unexpected source IP %d.%d.%d.%d (expected %s)",
+						drops, pkt[12], pkt[13], pkt[14], pkt[15], assignedIP.String())
+				}
 				continue
 			}
 			r.setSteadyWriteDeadline()

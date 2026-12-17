@@ -3,7 +3,6 @@ package tunnel
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"sync"
@@ -26,21 +25,32 @@ import (
 )
 
 const (
-	splitNICID          = tcpip.NICID(1)
-	maxBypassTCPConns   = 512
-	maxBypassUDPConns   = 256
-	bypassDialTimeout   = 10 * time.Second
-	bypassUDPIdleTime   = 45 * time.Second
-	fragCacheTTL        = 15 * time.Second
-	fragCacheMaxEntries = 256
+	splitNICID             = tcpip.NICID(1)
+	maxBypassTCPConns      = 2048
+	maxBypassUDPConns      = 1024
+	bypassQueueDepth       = 2048
+	bypassDialTimeout      = 10 * time.Second
+	bypassTCPIdleTime      = 5 * time.Minute
+	bypassTCPHalfCloseTime = 30 * time.Second
+	bypassUDPIdleTime      = 35 * time.Second
+	fragCacheTTL           = 15 * time.Second
+	fragCacheMaxEntries    = 256
 )
 
-var udpBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 65535)
-		return &b
-	},
-}
+var (
+	tcpCopyBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32*1024)
+			return &b
+		},
+	}
+	udpBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 65535)
+			return &b
+		},
+	}
+)
 
 type fragKey struct {
 	srcIP uint32
@@ -61,6 +71,8 @@ type PortSplitConfig struct {
 	IncludedCIDRs []routing.IPv4Cidr
 	ExcludedCIDRs []routing.IPv4Cidr
 	ServerIPs     []uint32
+	ServerProto   uint8  // 6=TCP (VeilTLS), 17=UDP (WireGuard); 0 exempts all ports on ServerIPs
+	ServerPort    uint16 // Outer VPN server transport port (e.g. 443 or 51820)
 	VpnDnsIPs     []uint32
 	MTU           int
 }
@@ -72,10 +84,16 @@ func (c *PortSplitConfig) ShouldRouteOverVPN(pkt []byte) bool {
 	if !ok {
 		return false
 	}
-	// 1. Never route VPN server control/data packets back into the tunnel.
+	// 1. Never route the VPN's own outer transport packets back into the tunnel.
+	//    When ServerProto and ServerPort are set (e.g. TCP/443 for VeilTLS or UDP/51820 for WireGuard),
+	//    ONLY that transport tuple is exempted — allowing other ports on the same server IP
+	//    (such as SSH TCP/22) to match PortRules and traverse the VPN tunnel!
 	for _, sip := range c.ServerIPs {
 		if dstIP == sip {
-			return false
+			if c.ServerProto == 0 || c.ServerPort == 0 || !hasPort || (proto == c.ServerProto && dstPort == c.ServerPort) {
+				return false
+			}
+			break
 		}
 	}
 	// 2. Always route configured VPN DNS server IPs through the VPN (even if inside RFC1918
@@ -106,18 +124,43 @@ func (c *PortSplitConfig) ShouldRouteOverVPN(pkt []byte) bool {
 	return false
 }
 
+// isBypassableUnicastIPv4 returns true only for unicast TCP/UDP IPv4 packets that should enter
+// the userspace bypass stack. Multicast (mDNS/SSDP), broadcast (NetBIOS/DHCP), loopback,
+// link-local, and non-TCP/UDP packets are dropped before gVisor so they cannot exhaust UDP slots.
+func isBypassableUnicastIPv4(pkt []byte) bool {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		return false
+	}
+	proto := pkt[9]
+	if proto != 6 && proto != 17 {
+		return false
+	}
+	b0 := pkt[16]
+	b1 := pkt[17]
+	if b0 == 0 || b0 == 127 || b0 >= 224 || (b0 == 169 && b1 == 254) {
+		return false
+	}
+	return true
+}
+
 // PortSplitTun wraps a real OS tun.Device (e.g. Wintun on Windows) so outbound packets matching
 // configured destination ports (e.g. TCP/22 SSH) or included CIDRs go through the VPN tunnel,
-// while non-matching TCP/UDP packets are transparently forwarded out the physical network interface
-// using an embedded gVisor userspace netstack bound via DialControlFunc (IP_UNICAST_IF on Windows).
+// while non-matching unicast TCP/UDP packets are transparently forwarded out the physical network
+// interface using an embedded gVisor userspace netstack bound via DialControlFunc + LocalAddr.
+//
+// Bypass inbound injection and outbound reply writing run on dedicated goroutines completely
+// decoupled from Read(), so heavy non-VPN traffic can NEVER block or starve VPN packets.
 type PortSplitTun struct {
 	inner       tun.Device
 	cfg         PortSplitConfig
 	dialControl DialControlFunc
+	localTCP    net.Addr
+	localUDP    net.Addr
 
-	ep           *channel.Endpoint
-	stk          *stack.Stack
-	notifyHandle *channel.NotificationHandle
+	ep          *channel.Endpoint
+	stk         *stack.Stack
+	bypassCh    chan []byte
+	inboundDone chan struct{}
 
 	writeMu   sync.Mutex
 	closeMu   sync.Mutex
@@ -127,15 +170,22 @@ type PortSplitTun struct {
 	closed    atomic.Bool
 	wg        sync.WaitGroup
 
-	activeTCP atomic.Int32
-	activeUDP atomic.Int32
+	activeTCP     atomic.Int32
+	activeUDP     atomic.Int32
+	droppedBypass atomic.Int64
 }
 
-func NewPortSplitTun(inner tun.Device, cfg PortSplitConfig, control DialControlFunc) (*PortSplitTun, error) {
+func NewPortSplitTun(
+	inner tun.Device,
+	cfg PortSplitConfig,
+	control DialControlFunc,
+	localTCP net.Addr,
+	localUDP net.Addr,
+) (*PortSplitTun, error) {
 	if cfg.MTU < 576 || cfg.MTU > 1500 {
 		cfg.MTU = 1380
 	}
-	ep := channel.New(1024, uint32(cfg.MTU), "")
+	ep := channel.New(bypassQueueDepth, uint32(cfg.MTU), "")
 	stk := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
@@ -143,9 +193,11 @@ func NewPortSplitTun(inner tun.Device, cfg PortSplitConfig, control DialControlF
 
 	sackOpt := tcpip.TCPSACKEnabled(true)
 	if err := stk.SetTransportProtocolOption(tcp.ProtocolNumber, &sackOpt); err != nil {
+		stk.Close()
 		return nil, fmt.Errorf("enable TCP SACK: %v", err)
 	}
 	if err := stk.CreateNIC(splitNICID, ep); err != nil {
+		stk.Close()
 		return nil, fmt.Errorf("create bypass NIC: %v", err)
 	}
 	if err := stk.SetPromiscuousMode(splitNICID, true); err != nil {
@@ -163,8 +215,12 @@ func NewPortSplitTun(inner tun.Device, cfg PortSplitConfig, control DialControlF
 		inner:       inner,
 		cfg:         cfg,
 		dialControl: control,
+		localTCP:    localTCP,
+		localUDP:    localUDP,
 		ep:          ep,
 		stk:         stk,
+		bypassCh:    make(chan []byte, bypassQueueDepth),
+		inboundDone: make(chan struct{}),
 		fragCache:   make(map[fragKey]fragEntry),
 		ctx:         ctx,
 		cancel:      cancel,
@@ -174,26 +230,61 @@ func NewPortSplitTun(inner tun.Device, cfg PortSplitConfig, control DialControlF
 	stk.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
 	udpFwd := udp.NewForwarder(stk, p.handleBypassUDP)
-	stk.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+	stk.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+		// Pre-check before udpFwd.HandlePacket clones pkt so saturated/closed state never leaks PacketBuffers.
+		if p.closed.Load() || p.activeUDP.Load() >= maxBypassUDPConns {
+			return true
+		}
+		return udpFwd.HandlePacket(id, pkt)
+	})
 
-	p.notifyHandle = ep.AddNotify(p)
+	p.wg.Add(2)
+	go p.bypassInboundLoop()
+	go p.bypassOutboundLoop()
 	return p, nil
 }
 
-// WriteNotify is called by gVisor's channel.Endpoint whenever the bypass netstack emits a reply IPv4 packet.
-func (p *PortSplitTun) WriteNotify() {
+// bypassInboundLoop feeds queued non-VPN IPv4 packets into gVisor off the TUN Read() hot path.
+func (p *PortSplitTun) bypassInboundLoop() {
+	defer p.wg.Done()
+	defer close(p.inboundDone)
 	for {
-		pkt := p.ep.Read()
+		select {
+		case <-p.ctx.Done():
+			return
+		case raw := <-p.bypassCh:
+			if p.closed.Load() {
+				return
+			}
+			buf := buffer.MakeWithData(raw)
+			pktBuf := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
+			p.ep.InjectInbound(ipv4.ProtocolNumber, pktBuf)
+			pktBuf.DecRef()
+		}
+	}
+}
+
+// bypassOutboundLoop drains reply IPv4 packets generated by gVisor and writes them back to the OS TUN.
+func (p *PortSplitTun) bypassOutboundLoop() {
+	defer p.wg.Done()
+	writeBuf := make([]byte, tunPacketOffset+p.cfg.MTU+256)
+	bufs := [][]byte{writeBuf}
+
+	for {
+		pkt := p.ep.ReadContext(p.ctx)
 		if pkt == nil {
 			return
 		}
 		view := pkt.ToView()
 		raw := view.AsSlice()
 		if len(raw) > 0 && !p.closed.Load() {
-			buf := make([]byte, tunPacketOffset+len(raw))
-			copy(buf[tunPacketOffset:], raw)
+			if tunPacketOffset+len(raw) > len(writeBuf) {
+				writeBuf = make([]byte, tunPacketOffset+len(raw))
+			}
+			copy(writeBuf[tunPacketOffset:], raw)
+			bufs[0] = writeBuf[:tunPacketOffset+len(raw)]
 			p.writeMu.Lock()
-			_, _ = p.inner.Write([][]byte{buf}, tunPacketOffset)
+			_, _ = p.inner.Write(bufs, tunPacketOffset)
 			p.writeMu.Unlock()
 		}
 		view.Release()
@@ -225,6 +316,7 @@ func (p *PortSplitTun) handleBypassTCP(r *tcp.ForwarderRequest) {
 		dialer := &net.Dialer{
 			Timeout:   bypassDialTimeout,
 			KeepAlive: 30 * time.Second,
+			LocalAddr: p.localTCP,
 			Control:   p.dialControl,
 		}
 		remoteConn, dialErr := dialer.DialContext(dialCtx, "tcp4", dstAddr)
@@ -234,6 +326,11 @@ func (p *PortSplitTun) handleBypassTCP(r *tcp.ForwarderRequest) {
 			return
 		}
 		defer remoteConn.Close()
+
+		if p.closed.Load() || p.ctx.Err() != nil {
+			r.Complete(true)
+			return
+		}
 
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
@@ -256,18 +353,40 @@ func (p *PortSplitTun) handleBypassTCP(r *tcp.ForwarderRequest) {
 		copyWg.Add(2)
 		go func() {
 			defer copyWg.Done()
-			_, _ = io.Copy(remoteConn, localConn)
+			copyWithIdleTimeout(remoteConn, localConn, bypassTCPIdleTime)
 			if tc, ok := remoteConn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
+			// Bound half-closed zombie flows so they cannot hold bypass TCP slots indefinitely.
+			_ = remoteConn.SetReadDeadline(time.Now().Add(bypassTCPHalfCloseTime))
 		}()
 		go func() {
 			defer copyWg.Done()
-			_, _ = io.Copy(localConn, remoteConn)
+			copyWithIdleTimeout(localConn, remoteConn, bypassTCPIdleTime)
 			_ = localConn.CloseWrite()
+			_ = localConn.SetReadDeadline(time.Now().Add(bypassTCPHalfCloseTime))
 		}()
 		copyWg.Wait()
 	}()
+}
+
+func copyWithIdleTimeout(dst, src net.Conn, idle time.Duration) {
+	bufPtr := tcpCopyBufPool.Get().(*[]byte)
+	defer tcpCopyBufPool.Put(bufPtr)
+	buf := *bufPtr
+	for {
+		_ = src.SetReadDeadline(time.Now().Add(idle))
+		n, rErr := src.Read(buf)
+		if n > 0 {
+			_ = dst.SetWriteDeadline(time.Now().Add(idle))
+			if _, wErr := dst.Write(buf[:n]); wErr != nil {
+				return
+			}
+		}
+		if rErr != nil {
+			return
+		}
+	}
 }
 
 func (p *PortSplitTun) handleBypassUDP(r *udp.ForwarderRequest) {
@@ -299,8 +418,9 @@ func (p *PortSplitTun) handleBypassUDP(r *udp.ForwarderRequest) {
 
 		dialCtx, cancel := context.WithTimeout(p.ctx, bypassDialTimeout)
 		dialer := &net.Dialer{
-			Timeout: bypassDialTimeout,
-			Control: p.dialControl,
+			Timeout:   bypassDialTimeout,
+			LocalAddr: p.localUDP,
+			Control:   p.dialControl,
 		}
 		remoteConn, dialErr := dialer.DialContext(dialCtx, "udp4", dstAddr)
 		cancel()
@@ -309,16 +429,22 @@ func (p *PortSplitTun) handleBypassUDP(r *udp.ForwarderRequest) {
 		}
 		defer remoteConn.Close()
 
-		// Immediately abort both UDP sockets when PortSplitTun.Close() cancels p.ctx (no 45s hang!)
+		// Immediately abort both UDP sockets when PortSplitTun.Close() cancels p.ctx.
 		stopClose := context.AfterFunc(p.ctx, func() {
 			_ = localConn.Close()
 			_ = remoteConn.Close()
 		})
 		defer stopClose()
 
+		// Track bidirectional activity so active UDP flows with >35s asymmetric periods
+		// (e.g. 25s WireGuard keepalives or periodic beacons) never lose their reply reader.
+		var lastActive atomic.Int64
+		lastActive.Store(time.Now().UnixNano())
+
 		stop := make(chan struct{})
 		go func() {
 			defer close(stop)
+			defer func() { _ = localConn.Close() }()
 			bufPtr := udpBufPool.Get().(*[]byte)
 			defer udpBufPool.Put(bufPtr)
 			buf := *bufPtr
@@ -326,8 +452,13 @@ func (p *PortSplitTun) handleBypassUDP(r *udp.ForwarderRequest) {
 				_ = remoteConn.SetReadDeadline(time.Now().Add(bypassUDPIdleTime))
 				n, err := remoteConn.Read(buf)
 				if err != nil {
+					if ne, ok := err.(net.Error); ok && ne.Timeout() && p.ctx.Err() == nil &&
+						time.Since(time.Unix(0, lastActive.Load())) < bypassUDPIdleTime {
+						continue
+					}
 					return
 				}
+				lastActive.Store(time.Now().UnixNano())
 				if _, err := localConn.Write(buf[:n]); err != nil {
 					return
 				}
@@ -341,25 +472,34 @@ func (p *PortSplitTun) handleBypassUDP(r *udp.ForwarderRequest) {
 			_ = localConn.SetReadDeadline(time.Now().Add(bypassUDPIdleTime))
 			n, err := localConn.Read(buf)
 			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() && p.ctx.Err() == nil &&
+					time.Since(time.Unix(0, lastActive.Load())) < bypassUDPIdleTime {
+					continue
+				}
 				break
 			}
+			lastActive.Store(time.Now().UnixNano())
 			if _, err := remoteConn.Write(buf[:n]); err != nil {
 				break
 			}
 		}
 		_ = remoteConn.Close()
+		_ = localConn.Close()
 		<-stop
 	}()
 }
 
-func (p *PortSplitTun) injectBypassPacket(pkt []byte) {
-	if p.closed.Load() || len(pkt) < 20 || pkt[0]>>4 != 4 {
+func (p *PortSplitTun) enqueueBypassPacket(pkt []byte) {
+	if p.closed.Load() || !isBypassableUnicastIPv4(pkt) {
 		return
 	}
-	buf := buffer.MakeWithData(append([]byte(nil), pkt...))
-	pktBuf := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
-	p.ep.InjectInbound(ipv4.ProtocolNumber, pktBuf)
-	pktBuf.DecRef()
+	cp := make([]byte, len(pkt))
+	copy(cp, pkt)
+	select {
+	case p.bypassCh <- cp:
+	default:
+		p.droppedBypass.Add(1)
+	}
 }
 
 func (p *PortSplitTun) decidePacketRoute(pkt []byte) bool {
@@ -400,7 +540,7 @@ func (p *PortSplitTun) decidePacketRoute(pkt []byte) bool {
 }
 
 // Read returns ONLY outbound packets that match the VPN routing policy (ports/CIDRs/VPN DNS);
-// non-matching IPv4 packets are transparently forwarded to the physical bypass netstack.
+// non-matching unicast IPv4 packets are queued asynchronously to the physical bypass netstack.
 func (p *PortSplitTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	for {
 		n, err := p.inner.Read(bufs, sizes, offset)
@@ -424,7 +564,7 @@ func (p *PortSplitTun) Read(bufs [][]byte, sizes []int, offset int) (int, error)
 				}
 				vpnCount++
 			} else {
-				p.injectBypassPacket(pkt)
+				p.enqueueBypassPacket(pkt)
 			}
 		}
 		if vpnCount > 0 {
@@ -454,14 +594,32 @@ func (p *PortSplitTun) Close() error {
 	p.closeMu.Unlock()
 
 	p.cancel()
-	if p.notifyHandle != nil {
-		p.ep.RemoveNotify(p.notifyHandle)
-	}
+	// Detach NIC and wait for bypassInboundLoop to exit BEFORE p.stk.Close() so no in-flight
+	// InjectInbound can race with gVisor's Fragmentation.Release().
+	_ = p.stk.RemoveNIC(splitNICID)
+	p.ep.Close()
+	<-p.inboundDone
 	p.stk.Close()
 	err := p.inner.Close()
-	p.wg.Wait()
-	return err
+
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		p.wg.Wait()
+	}()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitDone:
+			return err
+		case <-ticker.C:
+			// Abort any TCP endpoint that raced into RegisterTransportEndpoint right before Close().
+			for _, ep := range p.stk.RegisteredEndpoints() {
+				ep.Abort()
+			}
+		}
+	}
 }
 
 var _ tun.Device = (*PortSplitTun)(nil)
-var _ channel.Notification = (*PortSplitTun)(nil)

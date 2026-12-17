@@ -96,7 +96,7 @@
     const t = state.tunnel;
     if (!t) return;
     $('platform-badge').textContent = t.platform === 'windows' ? 'Windows' : 'Linux / Ubuntu';
-    $('version-badge').textContent = 'v' + (t.appVersion || '1.6.0');
+    $('version-badge').textContent = 'v' + (t.appVersion || '1.6.1');
     $('btn-export-all').hidden = state.profiles.length === 0;
 
     const privBanner = $('priv-banner');

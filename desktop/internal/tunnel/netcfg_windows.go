@@ -6,17 +6,21 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
 
+	"github.com/Minc3/veilvpn/desktop/internal/routing"
 	"golang.org/x/sys/windows"
+	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/tun"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
@@ -56,11 +60,13 @@ type mibIPForwardRow struct {
 }
 
 type physicalNet struct {
-	GatewayIP netip.Addr
-	IfIndex   uint32
-	LUID      winipcfg.LUID
-	IfaceName string
-	Subnets   []netip.Prefix
+	GatewayIP   netip.Addr
+	LocalIP     netip.Addr
+	IfIndex     uint32
+	IPv6IfIndex uint32
+	LUID        winipcfg.LUID
+	IfaceName   string
+	Subnets     []netip.Prefix
 }
 
 func (p physicalNet) isOnLinkIPv4(addr netip.Addr) bool {
@@ -99,24 +105,49 @@ func (p physicalNet) equalsConnectedSubnet(pfx netip.Prefix) bool {
 	return false
 }
 
-func (p physicalNet) dialControl() DialControlFunc {
-	if p.IfIndex == 0 {
+func (p physicalNet) localTCPAddr() net.Addr {
+	if !p.LocalIP.IsValid() || !p.LocalIP.Is4() {
 		return nil
 	}
-	ifIdx := p.IfIndex
+	return &net.TCPAddr{IP: net.IP(p.LocalIP.AsSlice())}
+}
+
+func (p physicalNet) localUDPAddr() net.Addr {
+	if !p.LocalIP.IsValid() || !p.LocalIP.Is4() {
+		return nil
+	}
+	return &net.UDPAddr{IP: net.IP(p.LocalIP.AsSlice())}
+}
+
+func (p physicalNet) isSocketBound() bool {
+	return p.IfIndex != 0
+}
+
+func (p physicalNet) dialControl() DialControlFunc {
+	if p.IfIndex == 0 && p.IPv6IfIndex == 0 {
+		return nil
+	}
+	ifIdx4 := p.IfIndex
+	ifIdx6 := p.IPv6IfIndex
 	return func(network, address string, c syscall.RawConn) error {
 		var sockErr error
 		err := c.Control(func(fd uintptr) {
 			switch network {
 			case "tcp4", "udp4":
+				if ifIdx4 == 0 {
+					return
+				}
 				// Winsock IP_UNICAST_IF expects interface index in network byte order (big-endian)
 				var buf [4]byte
-				binary.BigEndian.PutUint32(buf[:], ifIdx)
+				binary.BigEndian.PutUint32(buf[:], ifIdx4)
 				val := int(*(*uint32)(unsafe.Pointer(&buf[0])))
 				sockErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, ipUnicastIF, val)
 			case "tcp6", "udp6":
+				if ifIdx6 == 0 {
+					return
+				}
 				// Winsock IPV6_UNICAST_IF expects interface index in host byte order
-				sockErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, ipv6UnicastIF, int(ifIdx))
+				sockErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, ipv6UnicastIF, int(ifIdx6))
 			}
 		})
 		if err != nil {
@@ -124,6 +155,36 @@ func (p physicalNet) dialControl() DialControlFunc {
 		}
 		return sockErr
 	}
+}
+
+func linuxWireGuardFwMark() uint32 { return 0 }
+
+func bindWireGuardToPhysical(b conn.Bind, phys physicalNet, isIPv6 bool) bool {
+	if b == nil {
+		return false
+	}
+	if isIPv6 {
+		if phys.IPv6IfIndex == 0 {
+			return false
+		}
+		type winBinder6 interface {
+			BindSocketToInterface6(uint32, bool) error
+		}
+		if wb, ok := b.(winBinder6); ok {
+			return wb.BindSocketToInterface6(phys.IPv6IfIndex, false) == nil
+		}
+		return false
+	}
+	if phys.IfIndex == 0 {
+		return false
+	}
+	type winBinder4 interface {
+		BindSocketToInterface4(uint32, bool) error
+	}
+	if wb, ok := b.(winBinder4); ok {
+		return wb.BindSocketToInterface4(phys.IfIndex, false) == nil
+	}
+	return false
 }
 
 func IsPrivileged() bool {
@@ -159,7 +220,20 @@ func createPlatformTUN(preferredName string, mtu int) (tun.Device, string, error
 	return dev, realName, nil
 }
 
+func isVeilVirtualAdapter(friendlyName, desc string) bool {
+	fn := strings.ToLower(strings.TrimSpace(friendlyName))
+	ds := strings.ToLower(strings.TrimSpace(desc))
+	return strings.HasPrefix(fn, "veilvpn") || strings.Contains(ds, "wintun")
+}
+
 func detectPhysicalNet() (physicalNet, error) {
+	// Prefer scanning WinIPCfg adapters + IPv4 forwarding table so we NEVER accidentally select
+	// a lingering Wintun/VeilVPN adapter during rapid reconnects or mode toggles.
+	if phys, ok := detectPhysicalNetViaTable(); ok {
+		return phys, nil
+	}
+
+	// Fallback: GetBestRoute(1.1.1.1)
 	var row mibIPForwardRow
 	dst := uint32(0x01010101)
 	r1, _, _ := procGetBestRoute.Call(uintptr(dst), 0, uintptr(unsafe.Pointer(&row)))
@@ -176,18 +250,26 @@ func detectPhysicalNet() (physicalNet, error) {
 	}
 
 	var ifName string
+	var localIP netip.Addr
 	var subnets []netip.Prefix
 	if iface, err := net.InterfaceByIndex(int(row.ForwardIfIndex)); err == nil {
 		ifName = iface.Name
+		if isVeilVirtualAdapter(ifName, "") {
+			return physicalNet{}, errors.New("no active physical IPv4 interface found (only VeilVPN virtual adapter present)")
+		}
 		if addrs, aErr := iface.Addrs(); aErr == nil {
 			for _, a := range addrs {
 				if ipn, ok := a.(*net.IPNet); ok {
-					if ip4 := ipn.IP.To4(); ip4 != nil {
+					if ip4 := ipn.IP.To4(); ip4 != nil && !ip4.IsLoopback() {
+						var b [4]byte
+						copy(b[:], ip4)
+						addr := netip.AddrFrom4(b)
+						if !localIP.IsValid() && !addr.IsLinkLocalUnicast() {
+							localIP = addr
+						}
 						ones, bits := ipn.Mask.Size()
 						if bits == 32 {
-							var b [4]byte
-							copy(b[:], ip4)
-							subnets = append(subnets, netip.PrefixFrom(netip.AddrFrom4(b), ones).Masked())
+							subnets = append(subnets, netip.PrefixFrom(addr, ones).Masked())
 						}
 					}
 				}
@@ -197,11 +279,118 @@ func detectPhysicalNet() (physicalNet, error) {
 
 	return physicalNet{
 		GatewayIP: gwAddr,
+		LocalIP:   localIP,
 		IfIndex:   row.ForwardIfIndex,
 		LUID:      luid,
 		IfaceName: ifName,
 		Subnets:   subnets,
 	}, nil
+}
+
+func detectPhysicalNetViaTable() (physicalNet, bool) {
+	adapters, err := winipcfg.GetAdaptersAddresses(windows.AF_INET, winipcfg.GAAFlagDefault)
+	if err != nil {
+		return physicalNet{}, false
+	}
+
+	type candAdapter struct {
+		luid        winipcfg.LUID
+		ifIndex     uint32
+		ipv6IfIndex uint32
+		name        string
+		metric      uint32
+		localIP     netip.Addr
+		subnets     []netip.Prefix
+	}
+	byLUID := make(map[winipcfg.LUID]candAdapter, len(adapters))
+	for _, a := range adapters {
+		if a == nil || a.OperStatus != winipcfg.IfOperStatusUp || a.IfType == winipcfg.IfTypeSoftwareLoopback {
+			continue
+		}
+		if a.IfIndex == 0 || isVeilVirtualAdapter(a.FriendlyName(), a.Description()) {
+			continue
+		}
+		var localIP netip.Addr
+		var subnets []netip.Prefix
+		for ua := a.FirstUnicastAddress; ua != nil; ua = ua.Next {
+			ip := ua.Address.IP()
+			if ip == nil {
+				continue
+			}
+			ip4 := ip.To4()
+			if ip4 == nil || ip4.IsLoopback() {
+				continue
+			}
+			var b [4]byte
+			copy(b[:], ip4)
+			addr := netip.AddrFrom4(b)
+			if !localIP.IsValid() && !addr.IsLinkLocalUnicast() {
+				localIP = addr
+			}
+			bits := int(ua.OnLinkPrefixLength)
+			if bits > 0 && bits <= 32 {
+				subnets = append(subnets, netip.PrefixFrom(addr, bits).Masked())
+			}
+		}
+		if !localIP.IsValid() {
+			continue
+		}
+		byLUID[a.LUID] = candAdapter{
+			luid:        a.LUID,
+			ifIndex:     a.IfIndex,
+			ipv6IfIndex: a.IPv6IfIndex,
+			name:        a.FriendlyName(),
+			metric:      a.Ipv4Metric,
+			localIP:     localIP,
+			subnets:     subnets,
+		}
+	}
+	if len(byLUID) == 0 {
+		return physicalNet{}, false
+	}
+
+	routes, err := winipcfg.GetIPForwardTable2(windows.AF_INET)
+	if err != nil {
+		return physicalNet{}, false
+	}
+
+	bestMetric := uint64(math.MaxUint64)
+	bestHasGW := false
+	var best physicalNet
+	found := false
+	for i := range routes {
+		r := &routes[i]
+		if r.DestinationPrefix.PrefixLength != 0 || !r.DestinationPrefix.Prefix().Addr().IsUnspecified() {
+			continue
+		}
+		cand, ok := byLUID[r.InterfaceLUID]
+		if !ok {
+			continue
+		}
+		nh := r.NextHop.Addr()
+		if !nh.IsValid() || !nh.Is4() {
+			continue
+		}
+		hasGW := !nh.IsUnspecified()
+		effMetric := uint64(r.Metric) + uint64(cand.metric)
+		// Support both gateway default routes and on-link (0.0.0.0) PPPoE/WWAN/tethered routes,
+		// breaking equal-metric ties in favor of explicit gateway routes.
+		if !found || effMetric < bestMetric || (effMetric == bestMetric && hasGW && !bestHasGW) {
+			bestMetric = effMetric
+			bestHasGW = hasGW
+			best = physicalNet{
+				GatewayIP:   nh,
+				LocalIP:     cand.localIP,
+				IfIndex:     cand.ifIndex,
+				IPv6IfIndex: cand.ipv6IfIndex,
+				LUID:        cand.luid,
+				IfaceName:   cand.name,
+				Subnets:     cand.subnets,
+			}
+			found = true
+		}
+	}
+	return best, found
 }
 
 type pinnedWinRoute struct {
@@ -211,10 +400,11 @@ type pinnedWinRoute struct {
 }
 
 type osNetConfig struct {
-	closeOnce    sync.Once
-	tunLUID      winipcfg.LUID
-	pinnedRoutes []pinnedWinRoute
-	dnsApplied   bool
+	closeOnce     sync.Once
+	tunLUID       winipcfg.LUID
+	pinnedRoutes  []pinnedWinRoute
+	firewallRules []string
+	dnsApplied    bool
 }
 
 func applyOSNetworkConfig(plan netPlan, rawTun tun.Device) (*osNetConfig, error) {
@@ -240,35 +430,41 @@ func applyOSNetworkConfig(plan netPlan, rawTun tun.Device) (*osNetConfig, error)
 		return cleanupOnErr(fmt.Errorf("invalid local IPv4 %q", plan.LocalIP))
 	}
 
-	// 1. Pin VPN server IPv4 addresses to the physical NIC so tunnel transport never loops
+	// 1. Pin VPN server IPv4 addresses on the physical NIC ONLY as a fallback when the outer
+	//    VPN socket could NOT be bound directly via IP_UNICAST_IF / BindSocketToInterface4.
+	//    When OuterSocketBound is true (standard for both VeilTLS & WireGuard on Windows),
+	//    omitting the /32 physical pin lets other ports on the same server IP (e.g. SSH tcp/22)
+	//    traverse the VPN tunnel cleanly while outer :443 / :51820 exits directly out the NIC!
 	zeroV4 := netip.MustParseAddr("0.0.0.0")
 	serverPinnedSet := make(map[netip.Prefix]struct{}, len(plan.ServerV4s))
-	for _, sip := range plan.ServerV4s {
-		sAddr, err := netip.ParseAddr(sip)
-		if err != nil || !sAddr.Is4() {
-			continue
+	if !plan.OuterSocketBound {
+		for _, sip := range plan.ServerV4s {
+			sAddr, err := netip.ParseAddr(sip)
+			if err != nil || !sAddr.Is4() {
+				continue
+			}
+			pfx := netip.PrefixFrom(sAddr, 32)
+			if _, dup := serverPinnedSet[pfx]; dup {
+				continue
+			}
+			serverPinnedSet[pfx] = struct{}{}
+			nextHop := plan.Phys.GatewayIP
+			if plan.Phys.isOnLinkIPv4(sAddr) {
+				nextHop = zeroV4
+			}
+			// Only manage the route if it does not already exist on the physical interface
+			if _, existsErr := plan.Phys.LUID.Route(pfx, nextHop); existsErr == nil {
+				continue
+			}
+			if err := plan.Phys.LUID.AddRoute(pfx, nextHop, 1); err != nil {
+				return cleanupOnErr(fmt.Errorf("pin server route %s: %w", sip, err))
+			}
+			nc.pinnedRoutes = append(nc.pinnedRoutes, pinnedWinRoute{
+				luid:    plan.Phys.LUID,
+				dest:    pfx,
+				nextHop: nextHop,
+			})
 		}
-		pfx := netip.PrefixFrom(sAddr, 32)
-		if _, dup := serverPinnedSet[pfx]; dup {
-			continue
-		}
-		serverPinnedSet[pfx] = struct{}{}
-		nextHop := plan.Phys.GatewayIP
-		if plan.Phys.isOnLinkIPv4(sAddr) {
-			nextHop = zeroV4
-		}
-		// Only manage the route if it does not already exist on the physical interface
-		if _, existsErr := plan.Phys.LUID.Route(pfx, nextHop); existsErr == nil {
-			continue
-		}
-		if err := plan.Phys.LUID.AddRoute(pfx, nextHop, 1); err != nil {
-			return cleanupOnErr(fmt.Errorf("pin server route %s: %w", sip, err))
-		}
-		nc.pinnedRoutes = append(nc.pinnedRoutes, pinnedWinRoute{
-			luid:    plan.Phys.LUID,
-			dest:    pfx,
-			nextHop: nextHop,
-		})
 	}
 
 	// 2. Build deduplicated Wintun IPv4 & IPv6 routes and apply BEFORE SetIPAddresses
@@ -292,6 +488,12 @@ func applyOSNetworkConfig(plan netPlan, rawTun tun.Device) (*osNetConfig, error)
 	if plan.UseUserspacePortSplit {
 		addV4Route(netip.MustParsePrefix("0.0.0.0/1"), 5)
 		addV4Route(netip.MustParsePrefix("128.0.0.0/1"), 5)
+		// Also install explicit included CIDRs (e.g. 10.0.0.0/8) at lower metric on Wintun
+		for _, c := range plan.EffectiveCIDRs {
+			if pfx, err := netip.ParsePrefix(c.String()); err == nil {
+				addV4Route(pfx, 3)
+			}
+		}
 
 		// Keep explicit excluded CIDRs (e.g. local LAN) native on the physical NIC,
 		// NEVER overwriting or deleting pre-existing OS default/connected LAN/server routes!
@@ -406,7 +608,63 @@ func applyOSNetworkConfig(plan netPlan, rawTun tun.Device) (*osNetConfig, error)
 		}
 	}
 
+	// 5. On dual-stack Windows hosts in port-routing mode, block outbound global/ULA IPv6 on the
+	//    routed ports via temporary Windows Firewall rules so SSH/apps immediately get WSAEACCES
+	//    and fall back to IPv4 over the VPN (instead of silently bypassing via IPv6 with 0 B upload!).
+	if plan.UseUserspacePortSplit && len(plan.ServerV6s) == 0 {
+		nc.installWindowsIPv6PortBlock(plan.PortRules)
+	} else {
+		cleanupStaleWindowsIPv6PortBlock()
+	}
+
 	return nc, nil
+}
+
+func cleanupStaleWindowsIPv6PortBlock() {
+	for _, name := range []string{"VeilVPN-PortRoute-IPv6-TCP", "VeilVPN-PortRoute-IPv6-UDP"} {
+		cmd := exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+name)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		_ = cmd.Run()
+	}
+}
+
+func (nc *osNetConfig) installWindowsIPv6PortBlock(rules []routing.PortRule) {
+	// Always purge any stale rules for BOTH TCP and UDP first (covers crash + protocol removal).
+	cleanupStaleWindowsIPv6PortBlock()
+
+	var tcpPorts, udpPorts []string
+	for _, pr := range rules {
+		pStr := strconv.Itoa(int(pr.StartPort))
+		if pr.EndPort != pr.StartPort {
+			pStr = fmt.Sprintf("%d-%d", pr.StartPort, pr.EndPort)
+		}
+		if pr.Proto == routing.ProtoTCP || pr.Proto == routing.ProtoBoth {
+			tcpPorts = append(tcpPorts, pStr)
+		}
+		if pr.Proto == routing.ProtoUDP || pr.Proto == routing.ProtoBoth {
+			udpPorts = append(udpPorts, pStr)
+		}
+	}
+	addRule := func(name, proto string, ports []string) {
+		if len(ports) == 0 {
+			return
+		}
+		cmd := exec.Command(
+			"netsh", "advfirewall", "firewall", "add", "rule",
+			"name="+name,
+			"dir=out",
+			"action=block",
+			"protocol="+proto,
+			"remoteport="+strings.Join(ports, ","),
+			"remoteip=2000::/3,fc00::/7",
+		)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if err := cmd.Run(); err == nil {
+			nc.firewallRules = append(nc.firewallRules, name)
+		}
+	}
+	addRule("VeilVPN-PortRoute-IPv6-TCP", "TCP", tcpPorts)
+	addRule("VeilVPN-PortRoute-IPv6-UDP", "UDP", udpPorts)
 }
 
 func (nc *osNetConfig) Close() {
@@ -420,6 +678,11 @@ func (nc *osNetConfig) Close() {
 
 func (nc *osNetConfig) closeLocked() {
 	nc.closeOnce.Do(func() {
+		for _, name := range nc.firewallRules {
+			cmd := exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+name)
+			cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+			_ = cmd.Run()
+		}
 		if nc.dnsApplied {
 			_ = nc.tunLUID.FlushDNS(windows.AF_INET)
 		}

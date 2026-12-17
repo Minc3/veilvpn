@@ -14,7 +14,7 @@ import (
 	"github.com/Minc3/veilvpn/desktop/internal/store"
 )
 
-const AppVersion = "1.6.0"
+const AppVersion = "1.6.1"
 
 // WifiSnapshot represents the current local Wi-Fi SSID and IPv4 addresses.
 type WifiSnapshot struct {

@@ -50,6 +50,10 @@ func startWireGuardTunnel(
 	if err != nil {
 		return nil, fmt.Errorf("invalid WireGuard endpoint %q: %w", wg.Endpoint, err)
 	}
+	epPortNum, err := strconv.Atoi(epPort)
+	if err != nil || epPortNum < 1 || epPortNum > 65535 {
+		return nil, fmt.Errorf("invalid WireGuard endpoint port %q", epPort)
+	}
 	serverV4s, serverV6s, err := ResolveHostIPs(parentCtx, epHost)
 	if err != nil {
 		return nil, err
@@ -97,6 +101,9 @@ func startWireGuardTunnel(
 		profileDNS,
 		serverV4s,
 		serverV6s,
+		17, // UDP (WireGuard)
+		uint16(epPortNum),
+		false, // updated right after wgDev.Up() + bindWireGuardToPhysical()
 		effectiveRouting,
 		phys,
 	)
@@ -107,7 +114,7 @@ func startWireGuardTunnel(
 
 	var activeTun tun.Device = rawTun
 	if plan.UseUserspacePortSplit {
-		splitTun, err := NewPortSplitTun(rawTun, plan.SplitConfig, phys.dialControl())
+		splitTun, err := NewPortSplitTun(rawTun, plan.SplitConfig, phys.dialControl(), phys.localTCPAddr(), phys.localUDPAddr())
 		if err != nil {
 			_ = rawTun.Close()
 			return nil, fmt.Errorf("init port-based split router: %w", err)
@@ -116,7 +123,8 @@ func startWireGuardTunnel(
 	}
 
 	logger := device.NewLogger(device.LogLevelError, "[veilvpn-wg] ")
-	wgDev := device.NewDevice(activeTun, conn.NewDefaultBind(), logger)
+	wgBind := conn.NewDefaultBind()
+	wgDev := device.NewDevice(activeTun, wgBind, logger)
 
 	uapi, err := buildWireGuardUAPI(wg, resolvedEndpoint, plan)
 	if err != nil {
@@ -131,6 +139,7 @@ func startWireGuardTunnel(
 		wgDev.Close()
 		return nil, fmt.Errorf("bring WireGuard device up: %w", err)
 	}
+	plan.OuterSocketBound = bindWireGuardToPhysical(wgBind, phys, len(serverV4s) == 0 && len(serverV6s) > 0)
 
 	if parentCtx.Err() != nil {
 		wgDev.Close()
@@ -193,6 +202,9 @@ func buildWireGuardUAPI(wg model.WireGuardConfig, resolvedEndpoint string, plan 
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "private_key=%s\n", hex.EncodeToString(priv[:]))
+	if mark := linuxWireGuardFwMark(); mark != 0 {
+		fmt.Fprintf(&b, "fwmark=%d\n", mark)
+	}
 	b.WriteString("replace_peers=true\n")
 	fmt.Fprintf(&b, "public_key=%s\n", hex.EncodeToString(pub[:]))
 	if pskHex != "" {

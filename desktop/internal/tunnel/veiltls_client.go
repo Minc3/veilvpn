@@ -58,7 +58,7 @@ func (e *EstablishedVeilTLS) Close() {
 type DialControlFunc func(network, address string, c syscall.RawConn) error
 
 // DialVeilTLS establishes a TLS 1.3-only VeilTLS v1 tunnel connection with optional SPKI pinning.
-func DialVeilTLS(ctx context.Context, cfg model.VeilTlsConfig, control DialControlFunc) (*EstablishedVeilTLS, error) {
+func DialVeilTLS(ctx context.Context, cfg model.VeilTlsConfig, control DialControlFunc, localAddr net.Addr) (*EstablishedVeilTLS, error) {
 	host := strings.TrimSpace(cfg.ServerHost)
 	if host == "" {
 		return nil, errors.New("VeilTLS serverHost is empty")
@@ -122,6 +122,7 @@ func DialVeilTLS(ctx context.Context, cfg model.VeilTlsConfig, control DialContr
 	dialer := &net.Dialer{
 		Timeout:   connectTimeout,
 		KeepAlive: 30 * time.Second,
+		LocalAddr: localAddr,
 		Control:   control,
 	}
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
